@@ -22,11 +22,25 @@ const PRIVILEGED_SINKS = [
   "XMLHttpRequest",
   "WebSocket",
   "navigator.sendBeacon",
+  "navigator.clipboard",
+  "importScripts",
   "eval",
   "Function",
+  "document.cookie",
+  "$.ajax",
+  "$.get",
+  "$.post",
+  "$.getJSON",
+  "$.getScript",
+  "jQuery.ajax",
+  "jQuery.get",
+  "jQuery.post",
+  "jQuery.getJSON",
+  "jQuery.getScript",
   "chrome.cookies",
   "chrome.scripting",
   "chrome.declarativeNetRequest",
+  "chrome.runtime.setUninstallURL",
   "chrome.tabs.executeScript",
   "chrome.tabs.update",
   "chrome.webRequest",
@@ -40,8 +54,17 @@ const PRIVILEGED_SINKS = [
 const DOM_SINK_PROPS = new Set(["innerHTML", "outerHTML", "insertAdjacentHTML"]);
 const EXTENSION_ID_RE = /^[a-p]{32}$/;
 const URL_LITERAL_RE = /^(https?|wss?):\/\/[^\s"'<>]{4,}/i;
+const CSS_URL_RE = /url\(\s*["']?((?:https?|wss?):\/\/[^"')]+)["']?\s*\)|@import\s+["']((?:https?|wss?):\/\/[^"']+)["']/gi;
 const NOISE_URL_RE =
   /^https?:\/\/(www\.w3\.org|schemas\.|localhost|127\.0\.0\.1|example\.com|reactjs\.org|fb\.me|mozilla\.org\/MPL|opensource\.org)/i;
+
+// Known non-window postMessage receivers (MessageChannel ports, Web Workers, BroadcastChannel)
+const NON_WINDOW_POSTMESSAGE_RE =
+  /(?:^|\.)(?:port[12]?|messagePort|worker|serviceWorker|sharedWorker|broadcastChannel|channel|bc)\.postMessage$/i;
+
+// Explicit Window-like postMessage receivers
+const EXPLICIT_WINDOW_POSTMESSAGE_RE =
+  /^(?:(?:window|self|globalThis)\.)?(?:(?:top|parent|opener)\.)?postMessage$|^(?:top|parent|opener)\.postMessage$|\.contentWindow\.postMessage$|(?:^|\.)frames(?:\.\[DYNAMIC\]|\.[^.]+)\.postMessage$/;
 
 function parseSafe(code) {
   const baseOpts = {
@@ -133,6 +156,62 @@ function normalizeApi(path) {
     .replace(/^browser\./, "chrome.");
 }
 
+/**
+ * Checks whether the 2nd argument of `<x>.postMessage(msg, arg2)` looks like a
+ * Window `targetOrigin` (string, template literal, or `*.origin`) rather than a
+ * MessagePort transfer list (`[port]` or `{ transfer: [...] }`).
+ */
+function isLikelyTargetOriginArg(argNode, aliases) {
+  if (!argNode) return false;
+  if (argNode.type === "ArrayExpression" || argNode.type === "ObjectExpression") {
+    return false;
+  }
+  if (argNode.type === "Literal" && typeof argNode.value === "string") {
+    return true;
+  }
+  if (argNode.type === "TemplateLiteral") {
+    return true;
+  }
+  if (argNode.type === "BinaryExpression" && argNode.operator === "+") {
+    return (
+      isLikelyTargetOriginArg(argNode.left, aliases) ||
+      isLikelyTargetOriginArg(argNode.right, aliases)
+    );
+  }
+  if (argNode.type === "ConditionalExpression") {
+    return (
+      isLikelyTargetOriginArg(argNode.consequent, aliases) ||
+      isLikelyTargetOriginArg(argNode.alternate, aliases)
+    );
+  }
+  const path = resolveMemberPath(argNode, aliases) ?? "";
+  if (/(?:^|\.)(?:origin|targetOrigin|href)$/i.test(path)) {
+    return true;
+  }
+  return false;
+}
+
+/**
+ * Distinguishes true Window cross-context `postMessage` calls from MessageChannel
+ * `port1/port2.postMessage`, Web Worker `worker.postMessage`, and runtime `port.postMessage`.
+ */
+function isWindowPostMessageCall(callNode, rawCallee, api, aliases) {
+  if (api !== "postMessage" && !api.endsWith(".postMessage")) {
+    return false;
+  }
+  if (NON_WINDOW_POSTMESSAGE_RE.test(rawCallee) || NON_WINDOW_POSTMESSAGE_RE.test(api)) {
+    return false;
+  }
+  if (EXPLICIT_WINDOW_POSTMESSAGE_RE.test(rawCallee) || EXPLICIT_WINDOW_POSTMESSAGE_RE.test(api)) {
+    return true;
+  }
+  // For ambiguous minified receivers like `n.postMessage(...)`, require a targetOrigin-shaped 2nd argument
+  if ((callNode.arguments?.length ?? 0) >= 2) {
+    return isLikelyTargetOriginArg(callNode.arguments[1], aliases);
+  }
+  return false;
+}
+
 function extractKeysFromPayload(argNode) {
   const keys = [];
   if (!argNode) return ["*"];
@@ -146,7 +225,11 @@ function extractKeysFromPayload(argNode) {
       if (prop.type !== "Property") continue;
       const keyName = prop.key?.type === "Identifier" ? prop.key.name : prop.key?.value;
       if (typeof keyName === "string" && KEY_PROP_NAMES.has(keyName)) {
-        if (prop.value?.type === "Literal" && typeof prop.value.value === "string" && prop.value.value.length > 0) {
+        if (
+          prop.value?.type === "Literal" &&
+          typeof prop.value.value === "string" &&
+          prop.value.value.length > 0
+        ) {
           keys.push(prop.value.value);
         }
       }
@@ -225,6 +308,9 @@ function inspectHandlerBody(handlerNode, aliases) {
     },
     MemberExpression(node) {
       const path = normalizeApi(resolveMemberPath(node, aliases));
+      if (path === "document.cookie") {
+        sinks.add("document.cookie");
+      }
       if (/\.(origin|source|id)$/.test(path)) {
         checksOriginOrSource = true;
       }
@@ -266,14 +352,13 @@ function detectWrapperBody(fnName, bodyNode, aliases, messageWrappers) {
   if (!fnName || !bodyNode) return;
   walkSimple(bodyNode, {
     CallExpression(node) {
-      const api = normalizeApi(resolveMemberPath(node.callee, aliases));
+      const rawCallee = resolveMemberPath(node.callee, aliases);
+      if (!rawCallee) return;
+      const api = normalizeApi(rawCallee);
       if (api === "chrome.runtime.sendMessage" || api === "chrome.tabs.sendMessage") {
         messageWrappers.set(fnName, { channel: "runtime.message", wrappedApi: api });
-      } else if (api === "postMessage" || api === "window.postMessage") {
-        messageWrappers.set(fnName, {
-          channel: "window.message",
-          wrappedApi: "window.postMessage",
-        });
+      } else if (isWindowPostMessageCall(node, rawCallee, api, aliases)) {
+        messageWrappers.set(fnName, { channel: "window.message", wrappedApi: "window.postMessage" });
       }
     },
   });
@@ -288,8 +373,11 @@ function runRegexFallback(filePath, code, primaryContext) {
   const patterns = [
     { re: /\beval\s*\(/g, label: "eval()", category: "RHC/EVAL", severity: "HIGH" },
     { re: /\bnew\s+Function\s*\(/g, label: "new Function()", category: "RHC/EVAL", severity: "HIGH" },
+    { re: /\bimportScripts\s*\(/g, label: "importScripts()", category: "RHC/EVAL", severity: "HIGH" },
     { re: /\b(chrome|browser)\.cookies\./g, label: "chrome.cookies", category: "CHROME_API", severity: "HIGH" },
     { re: /\b(chrome|browser)\.scripting\./g, label: "chrome.scripting", category: "CHROME_API", severity: "HIGH" },
+    { re: /\bdocument\.cookie\b/g, label: "document.cookie", category: "DOM", severity: "HIGH" },
+    { re: /\bnavigator\.clipboard\./g, label: "navigator.clipboard", category: "DOM", severity: "MEDIUM" },
     { re: /\bfetch\s*\(/g, label: "fetch", category: "NETWORK", severity: "MEDIUM" },
   ];
 
@@ -341,6 +429,35 @@ function runRegexFallback(filePath, code, primaryContext) {
 }
 
 /**
+ * Extracts external HTTP(S)/WS URLs from CSS files (kept separate from JS URLs
+ * so skipped/style assets still expose external font, beacon, or tracker endpoints).
+ */
+export function extractUrlsFromCss(filePath, cssContent, primaryContext = "UNKNOWN") {
+  if (!cssContent) return [];
+  const results = [];
+  const seen = new Set();
+  const lines = cssContent.split("\n");
+
+  for (let i = 0; i < lines.length; i++) {
+    CSS_URL_RE.lastIndex = 0;
+    let match;
+    while ((match = CSS_URL_RE.exec(lines[i])) !== null) {
+      const url = (match[1] || match[2] || "").trim();
+      if (!url || NOISE_URL_RE.test(url) || seen.has(url)) continue;
+      seen.add(url);
+      results.push({
+        url,
+        file: filePath,
+        line: i + 1,
+        context: primaryContext,
+      });
+    }
+  }
+
+  return results;
+}
+
+/**
  * Single-pass Acorn (+ acorn-loose fallback) analyzer extracting sinks, bridge endpoints,
  * chrome/browser aliases, custom wrapper functions, boundary findings, URLs, and dynamic injections.
  */
@@ -359,6 +476,7 @@ export function analyzeJavaScriptFile(filePath, code, primaryContext) {
   const dynamicContexts = [];
   const urls = [];
   const seenUrls = new Set();
+  const cookieWriteNodes = new WeakSet();
 
   const getSnippet = (line) => (lines[line - 1] ?? "").trim().slice(0, 140);
 
@@ -384,7 +502,7 @@ export function analyzeJavaScriptFile(filePath, code, primaryContext) {
     });
   }
 
-  // Pass 1: Basic chrome/browser aliases, simple destructuring, and custom sendMessage wrappers
+  // Pass 1: Collect chrome/browser aliases, simple destructuring, and custom sendMessage wrappers
   walkSimple(ast, {
     VariableDeclarator(node) {
       if (!node.init) return;
@@ -404,7 +522,11 @@ export function analyzeJavaScriptFile(filePath, code, primaryContext) {
         if (target && /^(globalThis\.|self\.|window\.)?(chrome|browser)\b/.test(target)) {
           const base = normalizeApi(target);
           for (const prop of node.id.properties ?? []) {
-            if (prop.type === "Property" && prop.key?.type === "Identifier" && prop.value?.type === "Identifier") {
+            if (
+              prop.type === "Property" &&
+              prop.key?.type === "Identifier" &&
+              prop.value?.type === "Identifier"
+            ) {
               aliases.set(prop.value.name, `${base}.${prop.key.name}`);
             }
           }
@@ -414,6 +536,14 @@ export function analyzeJavaScriptFile(filePath, code, primaryContext) {
     FunctionDeclaration(node) {
       if (node.id?.name && node.body) {
         detectWrapperBody(node.id.name, node.body, aliases, messageWrappers);
+      }
+    },
+    AssignmentExpression(node) {
+      if (node.left?.type === "MemberExpression") {
+        const leftPath = normalizeApi(resolveMemberPath(node.left, aliases));
+        if (leftPath === "document.cookie") {
+          cookieWriteNodes.add(node.left);
+        }
       }
     },
   });
@@ -439,15 +569,29 @@ export function analyzeJavaScriptFile(filePath, code, primaryContext) {
     AssignmentExpression(node) {
       if (node.left?.type === "MemberExpression") {
         const prop = node.left.property?.name ?? node.left.property?.value;
-        if (DOM_SINK_PROPS.has(prop)) {
-          addSink(
-            node.loc?.start.line ?? 1,
-            node.loc?.start.column ?? 0,
-            prop,
-            "DOM",
-            "MEDIUM"
-          );
+        const leftPath = normalizeApi(resolveMemberPath(node.left, aliases));
+        const line = node.loc?.start.line ?? 1;
+        const column = node.loc?.start.column ?? 0;
+
+        if (leftPath === "document.cookie") {
+          addSink(line, column, "document.cookie (write)", "DOM", "HIGH");
+        } else if (DOM_SINK_PROPS.has(prop)) {
+          addSink(line, column, prop, "DOM", "MEDIUM");
         }
+      }
+    },
+
+    MemberExpression(node) {
+      if (cookieWriteNodes.has(node)) return;
+      const path = normalizeApi(resolveMemberPath(node, aliases));
+      if (path === "document.cookie") {
+        addSink(
+          node.loc?.start.line ?? 1,
+          node.loc?.start.column ?? 0,
+          "document.cookie",
+          "DOM",
+          "HIGH"
+        );
       }
     },
 
@@ -506,6 +650,23 @@ export function analyzeJavaScriptFile(filePath, code, primaryContext) {
           context: primaryContext,
           message: "eval() detected (Remotely Hosted Code or dynamic execution risk).",
         });
+      } else if (api === "importScripts") {
+        addSink(line, column, "importScripts()", "RHC/EVAL", "HIGH");
+        const hasRemoteOrDynamic = (node.arguments ?? []).some(
+          (arg) =>
+            arg.type !== "Literal" ||
+            (typeof arg.value === "string" && /^https?:\/\//i.test(arg.value))
+        );
+        if (hasRemoteOrDynamic) {
+          findings.push({
+            severity: "HIGH",
+            ruleId: "DYNAMIC_IMPORT_SCRIPTS",
+            file: filePath,
+            line,
+            context: primaryContext,
+            message: "importScripts() invoked with a remote URL or dynamic path expression.",
+          });
+        }
       } else if (
         (api === "setTimeout" || api === "setInterval") &&
         node.arguments[0]?.type === "Literal" &&
@@ -527,10 +688,36 @@ export function analyzeJavaScriptFile(filePath, code, primaryContext) {
         node.arguments[0].value.toLowerCase() === "script"
       ) {
         addSink(line, column, 'createElement("script")', "RHC/EVAL", "HIGH");
+      } else if (api === "$.getScript" || api === "jQuery.getScript") {
+        addSink(line, column, `${api}()`, "RHC/EVAL", "HIGH");
+        findings.push({
+          severity: "HIGH",
+          ruleId: "JQUERY_GET_SCRIPT",
+          file: filePath,
+          line,
+          context: primaryContext,
+          message: `${api}() fetches and executes external JavaScript (Remotely Hosted Code risk).`,
+        });
+      } else if (
+        api === "$.ajax" ||
+        api === "$.get" ||
+        api === "$.post" ||
+        api === "$.getJSON" ||
+        api === "jQuery.ajax" ||
+        api === "jQuery.get" ||
+        api === "jQuery.post" ||
+        api === "jQuery.getJSON"
+      ) {
+        addSink(line, column, api, "NETWORK", "MEDIUM");
       } else if (api === "document.write" || api === "document.writeln") {
         addSink(line, column, api, "DOM", "MEDIUM");
+      } else if (api.startsWith("navigator.clipboard.")) {
+        const isRead = api === "navigator.clipboard.read" || api === "navigator.clipboard.readText";
+        addSink(line, column, api, "DOM", isRead ? "HIGH" : "MEDIUM");
       } else if (api === "fetch" || api === "navigator.sendBeacon") {
         addSink(line, column, api, "NETWORK", "MEDIUM");
+      } else if (api === "chrome.runtime.setUninstallURL") {
+        addSink(line, column, api, "CHROME_API", "MEDIUM");
       } else if (
         api.startsWith("chrome.cookies.") ||
         api.startsWith("chrome.scripting.") ||
@@ -647,25 +834,14 @@ export function analyzeJavaScriptFile(filePath, code, primaryContext) {
         }
       }
 
-      // D. Window postMessage Bridge
-      if (
-        api === "postMessage" ||
-        api === "window.postMessage" ||
-        api.endsWith(".postMessage")
-      ) {
-        addSink(
-          line,
-          column,
-          api === "postMessage" ? "window.postMessage" : api,
-          "BRIDGE",
-          "INFO"
-        );
-        pushEndpoint("window.message", "sender", extractKeysFromPayload(node.arguments[0]));
+      // D. Window postMessage Bridge (receiver + 2nd-arg-shape filtered against MessagePort/Worker noise)
+      if (isWindowPostMessageCall(node, rawCallee, api, aliases)) {
+        const displayApi = api === "postMessage" ? "window.postMessage" : api;
+        addSink(line, column, displayApi, "BRIDGE", "INFO");
+        pushEndpoint("window.message", "sender", extractKeysFromPayload(node.arguments[0]), [], displayApi);
       }
       if (
-        (api === "window.addEventListener" ||
-          api === "addEventListener" ||
-          api === "self.addEventListener") &&
+        (api === "addEventListener" || api === "window.addEventListener" || api === "self.addEventListener") &&
         node.arguments[0]?.type === "Literal" &&
         node.arguments[0].value === "message"
       ) {

@@ -1,15 +1,16 @@
 import { unzipSync } from "fflate";
 
 export const UNPACK_LIMITS = {
-  MAX_HEADER_BYTES: 10 * 1024 * 1024,       // 10 MB CRX header cap
-  MAX_TOTAL_UNZIPPED: 80 * 1024 * 1024,     // 80 MB total decompressed ceiling
-  MAX_SINGLE_TEXT_BYTES: 5 * 1024 * 1024,   // 5 MB per text file
+  MAX_HEADER_BYTES: 10 * 1024 * 1024,             // 10 MB CRX header cap
+  MAX_TOTAL_UNZIPPED: 80 * 1024 * 1024,           // 80 MB total decompressed ceiling
+  MAX_SINGLE_TEXT_BYTES: 5 * 1024 * 1024,         // 5 MB per text file
   MAX_SINGLE_BINARY_MAGIC_BYTES: 10 * 1024 * 1024, // 10 MB max binary inflate for magic bytes
   MAX_ENTRIES: 10000,
 };
 
-const TEXT_EXT_RE = /\.(js|mjs|cjs|json|html|htm|css|ts|jsx|tsx|xml|txt|md|svg|map)$/i;
+const TEXT_EXT_RE = /\.(js|mjs|cjs|json|html|htm|css|ts|jsx|tsx|xml|txt|md|svg|map|yaml|yml)$/i;
 const WASM_EXT_RE = /\.wasm$/i;
+const MACOS_GARBAGE_RE = /(?:^|\/)(?:__MACOSX(?:\/|$)|\.DS_Store$|Thumbs\.db$)/i;
 
 const SHA256_K = new Uint32Array([
   0x428a2f98, 0x71374491, 0xb5c0fbcf, 0xe9b5dba5, 0x3956c25b, 0x59f111f1, 0x923f82a4, 0xab1c5ed5,
@@ -130,6 +131,16 @@ export async function sha256Hex(bufferOrBytes) {
   return pureJsSha256Hex(bytes);
 }
 
+export function stripBom(text) {
+  if (typeof text !== "string" || text.length === 0) return "";
+  return text.charCodeAt(0) === 0xfeff ? text.slice(1) : text;
+}
+
+export function isTextExtension(filePath) {
+  if (!filePath || WASM_EXT_RE.test(filePath)) return false;
+  return TEXT_EXT_RE.test(filePath);
+}
+
 function bytesToHexSpaced(uint8Array, maxBytes = 16) {
   const count = Math.min(uint8Array.byteLength, maxBytes);
   const parts = [];
@@ -148,7 +159,63 @@ function hasBinaryNullBytes(uint8Array) {
 }
 
 function cleanEntryPath(rawPath) {
-  return String(rawPath || "").replace(/^\.?\//, "").replace(/\\/g, "/");
+  return String(rawPath || "")
+    .replace(/\\/g, "/")
+    .replace(/^\/+/, "")
+    .replace(/^\.\//, "");
+}
+
+/**
+ * Strips a redundant single top-level wrapper folder (common in GitHub/macOS ZIPs
+ * and unpacked folder drops) while ignoring __MACOSX/.DS_Store artifacts during detection.
+ */
+export function stripCommonWrapperDir(entries) {
+  if (!Array.isArray(entries) || entries.length === 0) {
+    return { entries, strippedWrapperDir: null };
+  }
+
+  const meaningful = entries.filter((e) => !MACOS_GARBAGE_RE.test(e.path));
+  if (meaningful.length === 0) {
+    return { entries, strippedWrapperDir: null };
+  }
+
+  // If manifest.json already sits at root, keep paths untouched
+  if (meaningful.some((e) => e.path === "manifest.json")) {
+    return { entries, strippedWrapperDir: null };
+  }
+
+  const firstSegments = new Set();
+  for (const e of meaningful) {
+    const slashIdx = e.path.indexOf("/");
+    if (slashIdx <= 0) {
+      // Found a root-level file outside any wrapper directory
+      return { entries, strippedWrapperDir: null };
+    }
+    firstSegments.add(e.path.slice(0, slashIdx));
+    if (firstSegments.size > 1) {
+      return { entries, strippedWrapperDir: null };
+    }
+  }
+
+  const [wrapperName] = firstSegments;
+  const prefix = `${wrapperName}/`;
+
+  const stripped = [];
+  for (const e of entries) {
+    if (e.path.startsWith(prefix)) {
+      const nextPath = e.path.slice(prefix.length);
+      if (nextPath) {
+        stripped.push({ ...e, path: nextPath });
+      }
+    } else if (!MACOS_GARBAGE_RE.test(e.path)) {
+      stripped.push(e);
+    }
+  }
+
+  return {
+    entries: stripped,
+    strippedWrapperDir: wrapperName,
+  };
 }
 
 function findZipOffset(buf) {
@@ -193,8 +260,8 @@ function findZipOffset(buf) {
 }
 
 /**
- * Unpacks a CRX3, CRX2, or ZIP archive with ZIP-bomb guards and full binary/WASM inventory.
- * Binary assets are never UTF-8 decoded; only their metadata and first 16 magic bytes are retained.
+ * Unpacks a CRX3, CRX2, or ZIP archive with ZIP-bomb guards, wrapper-folder stripping,
+ * UTF-8 BOM cleanup, and full binary/WASM asset inventory.
  */
 export async function unpackCrx(arrayBuffer) {
   const bytes = new Uint8Array(arrayBuffer);
@@ -261,7 +328,6 @@ export async function unpackCrx(arrayBuffer) {
         return true;
       }
 
-      // Binary or WASM asset: inflate only if within magic-byte cap, never UTF-8 decode
       const canInflateForMagic =
         origSize <= UNPACK_LIMITS.MAX_SINGLE_BINARY_MAGIC_BYTES &&
         plannedInflateBytes + origSize <= UNPACK_LIMITS.MAX_TOTAL_UNZIPPED;
@@ -284,7 +350,6 @@ export async function unpackCrx(arrayBuffer) {
     },
   });
 
-  // Verify actual decompressed byte sum in case a hostile ZIP lied about originalSize
   let actualTotalInflated = 0;
   for (const data of Object.values(unzipped)) {
     actualTotalInflated += data.byteLength;
@@ -294,20 +359,18 @@ export async function unpackCrx(arrayBuffer) {
   }
 
   const decoder = new TextDecoder("utf-8", { fatal: false });
-  const entries = [];
+  const rawEntries = [];
 
   for (const meta of inventoryMap.values()) {
     const rawData = unzipped[meta.rawName] || null;
     const actualBytes = rawData ? rawData.byteLength : meta.bytes;
-
-    // Detect NUL bytes in files with text extensions (e.g., misnamed binary blobs)
     const detectedBinary =
       meta.isBinary || (rawData !== null && hasBinaryNullBytes(rawData));
 
     if (detectedBinary) {
       const magicHex = rawData ? bytesToHexSpaced(rawData, 16) : "";
       const isWasmMagic = magicHex.startsWith("00 61 73 6D");
-      entries.push({
+      rawEntries.push({
         path: meta.path,
         isBinary: true,
         isWasm: meta.isWasm || isWasmMagic,
@@ -318,25 +381,128 @@ export async function unpackCrx(arrayBuffer) {
         skippedReason: meta.skippedReason,
       });
     } else {
-      entries.push({
+      const decoded = rawData ? stripBom(decoder.decode(rawData)) : "";
+      rawEntries.push({
         path: meta.path,
         isBinary: false,
         isWasm: false,
         bytes: actualBytes,
         compressedBytes: meta.compressedBytes,
         magicHex: "",
-        content: rawData ? decoder.decode(rawData) : "",
+        content: decoded,
         skippedReason: meta.skippedReason,
       });
     }
   }
 
+  const { entries, strippedWrapperDir } = stripCommonWrapperDir(rawEntries);
   entries.sort((a, b) => a.path.localeCompare(b.path));
 
   return {
     format,
     sha256,
     packageBytes: bytes.byteLength,
+    strippedWrapperDir,
+    entries,
+  };
+}
+
+/**
+ * Normalizes pre-read unpacked folder descriptors into the exact unpackCrx() output contract.
+ * Supports ArrayBuffer payloads (transferred into Web Worker) or already-decoded strings.
+ */
+export async function prepareFolderEntries(rawFolderEntries) {
+  if (!Array.isArray(rawFolderEntries) || rawFolderEntries.length === 0) {
+    throw new Error("Selected folder is empty or contains no readable files.");
+  }
+
+  if (rawFolderEntries.length > UNPACK_LIMITS.MAX_ENTRIES) {
+    throw new Error(`Folder exceeds maximum entry limit (${UNPACK_LIMITS.MAX_ENTRIES}).`);
+  }
+
+  const decoder = new TextDecoder("utf-8", { fatal: false });
+  const rawEntries = [];
+  let totalBytes = 0;
+
+  for (const item of rawFolderEntries) {
+    const path = cleanEntryPath(item.path);
+    if (!path) continue;
+
+    const declaredBytes = Number(item.bytes) || 0;
+    totalBytes += declaredBytes;
+    if (totalBytes > UNPACK_LIMITS.MAX_TOTAL_UNZIPPED) {
+      throw new Error("Folder exceeds 80 MB total safety limit.");
+    }
+
+    const bufBytes =
+      item.buffer instanceof ArrayBuffer
+        ? new Uint8Array(item.buffer)
+        : item.buffer instanceof Uint8Array
+          ? item.buffer
+          : null;
+
+    const isWasmExt = WASM_EXT_RE.test(path);
+    const hasNulls = !item.isBinary && bufBytes !== null && hasBinaryNullBytes(bufBytes);
+    const detectedBinary = Boolean(item.isBinary || isWasmExt || hasNulls);
+
+    if (detectedBinary) {
+      const magicHex =
+        typeof item.magicHex === "string" && item.magicHex.length > 0
+          ? item.magicHex
+          : bufBytes
+            ? bytesToHexSpaced(bufBytes, 16)
+            : "";
+      const isWasmMagic = magicHex.startsWith("00 61 73 6D");
+
+      rawEntries.push({
+        path,
+        isBinary: true,
+        isWasm: Boolean(item.isWasm || isWasmExt || isWasmMagic),
+        bytes: declaredBytes || (bufBytes ? bufBytes.byteLength : 0),
+        compressedBytes: declaredBytes || (bufBytes ? bufBytes.byteLength : 0),
+        magicHex,
+        content: null,
+        skippedReason: item.skippedReason ?? null,
+      });
+    } else {
+      let content = "";
+      if (item.skippedReason === "exceeds_single_text_limit") {
+        content = "";
+      } else if (typeof item.content === "string") {
+        content = stripBom(item.content);
+      } else if (bufBytes) {
+        content = stripBom(decoder.decode(bufBytes));
+      }
+
+      rawEntries.push({
+        path,
+        isBinary: false,
+        isWasm: false,
+        bytes: declaredBytes || (bufBytes ? bufBytes.byteLength : content.length),
+        compressedBytes: declaredBytes || (bufBytes ? bufBytes.byteLength : content.length),
+        magicHex: "",
+        content,
+        skippedReason: item.skippedReason ?? null,
+      });
+    }
+  }
+
+  const { entries, strippedWrapperDir } = stripCommonWrapperDir(rawEntries);
+  entries.sort((a, b) => a.path.localeCompare(b.path));
+
+  // Deterministic folder fingerprint over sorted paths, sizes, and magic/prefix samples
+  const fingerprintParts = entries.map((e) => {
+    const sample = e.isBinary ? e.magicHex : (e.content ?? "").slice(0, 64);
+    return `${e.path}|${e.bytes}|${sample}`;
+  });
+  const fingerprintBytes = new TextEncoder().encode(fingerprintParts.join("\n"));
+  const sha256 = await sha256Hex(fingerprintBytes);
+
+  return {
+    format: "FOLDER",
+    sha256,
+    packageBytes: totalBytes,
+    strippedWrapperDir,
     entries,
   };
 }

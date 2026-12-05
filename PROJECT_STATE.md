@@ -1,200 +1,236 @@
-# CRX Security Workbench — Project State (v0.1.0 Baseline)
+# CRX Security Workbench — Project State (v0.2 Phase A Complete)
 
 ## 1. Current Status & Verification
-- **Milestone:** **v0.1.0 Complete** (Working End-to-End Vertical Slice)
-- **Completed:**
+- **Baseline Release:** `v0.1.0` tagged on `main` (`Rahul-xd/crx-security-workbench`), configured as a GitHub **Template repository**, with GitHub Actions publishing both the live HTTPS PWA and a rolling standalone `crx-workbench-offline.html` Release.
+- **Active Branch & Milestone:** `v0.2-changes` — **v0.2 Phase A Complete & Verified**
+- **Completed Milestones & Phases:**
   - Architecture design & 7-point adversarial pre-build audit
-  - **Batch 1:** Project scaffold, `package.json`, dual-mode `vite.config.js`, `index.html`, `src/index.css`, `npm install`
-  - **Batch 2:** All 6 `src/engine/*` analysis modules + 2 `src/worker/*` RPC files
-  - **Batch 3:** Zustand store (`useWorkbenchStore.js`), React 19 entrypoint (`main.jsx`), 3-pane UI (`App.jsx`, `TopBar.jsx`, `PackageExplorer.jsx`, `CodeViewer.jsx`, `TriagePanel.jsx`)
+  - **v0.1.0 (Batches 1–3):** Full dual-mode Vite scaffold, pure JS engine, handshake-guarded Web Worker RPC, Zustand v5 store, React 19 + CodeMirror 6 3-pane UI, GitHub Actions CI/CD
+  - **v0.1.0 Field Test & Legacy Tool Audit:** Tested on Tampermonkey v5.5.1 over `file://`; audited legacy `Extension Audit Packer` HTML tool and synthesized the unified 4-phase `v0.2` roadmap
+  - **v0.2 Phase A (Batches A1–A2):** `safeStorage.js`, `vendorAndEntropy.js` (fingerprinting, entropy, obfuscation, Trojan vendor API detector, ignore globs), unpacked folder ingestion + BOM/wrapper stripping, JSONC-tolerant pre-formatted manifest auditor with entrypoint cross-check, `port.postMessage` false-positive filter + expanded sinks, stateful Worker/fallback cache (`ANALYZE_FOLDER`, `CLOSE_PACKAGE`), **Core Custom** default selection, and Priority-Grouped `PackageExplorer`
 - **Verified Working In All 3 Modes:**
   - `npm run dev` (local Vite dev server)
-  - `npm run build:pwa` + `npm run preview` (primary HTTPS Static PWA build in `dist/`)
-  - `npm run build:offline` (air-gapped single-file HTML in `dist-offline/index.html` opened directly via `file://`)
-- **Next Steps:**
-  1. Lock this exact state with Git tag `v0.1.0` and enable **Template repository** on GitHub.
-  2. Add `.github/workflows/deploy.yml` to auto-publish the HTTPS PWA (GitHub Pages) + downloadable `crx-workbench-offline.html` (GitHub Release).
-  3. Test on real extensions on the office Chromebook, log issues/friction in `CHANGES.md`, then iterate on branch `v0.2-changes`.
+  - `npm run build:pwa` + `npm run preview` (primary HTTPS Static PWA in `dist/`)
+  - `npm run build:offline` (air-gapped single-file HTML in `dist-offline/index.html` opened directly via `file://` with 0 CSP errors and green `Worker` badge)
+- **Next Up:** **v0.2 Phase B** — Install `astring`, implement `src/engine/astNormalizer.js` (Tier 1A `<= 350 KB` AST deobfuscate + `astring`, Tier 1B `350 KB–1.2 MB` `lightFormatJs` + single Acorn parse, Tier 2 `1.2–2.5 MB`, Tier 3 `> 2.5 MB`/vendor), add `NORMALIZE_FILE` / `FORCE_SCAN_FILE` worker RPCs, and add `Formatted / Raw Original` canonical toggle + `Wrap` / `Copy File` in `CodeViewer.jsx`.
 
 ---
 
 ## 2. How the Source Code Works (Plain-English Reading Guide)
 
-Think of the codebase as **three completely separate layers**. You never have to understand all 19 files at once—each layer has one job:
+Think of the codebase as **four clean, isolated layers**—you never have to hold all files in your head at once:
 
-1. **The Brain (`src/engine/`):** Pure JavaScript with zero React and zero HTML. You give it raw `.crx`/`.zip` bytes (`ArrayBuffer`), and it hands back a plain JSON object called `AnalysisReport` containing all unpacked files, security findings, cross-context flows, and URLs.
-2. **The Bridge (`src/worker/` + `src/store/`):**
-   - `src/worker/` runs the Brain in a background browser thread (**Web Worker**) so Chrome never freezes on big files. If `file://` blocks background workers, it automatically falls back to running on the main thread in tiny chunks.
-   - `src/store/useWorkbenchStore.js` is the app's **shared memory board** (Zustand). Every screen reads from and writes to this one store instead of passing props through five components.
-3. **The Screen (`src/components/` + `src/App.jsx`):** Thin React UI panels that simply display whatever is currently sitting in `useWorkbenchStore`.
+1. **Utilities (`src/utils/`):** Browser-safe helpers (`safeStorage.js` wraps `localStorage` so locked-down `file://` profiles never throw `SecurityError`).
+2. **The Brain (`src/engine/`):** 100% pure JavaScript with zero React and zero DOM/HTML APIs. Give it an archive (`ArrayBuffer`) or unpacked folder entries, and it returns a plain JSON object called `AnalysisReport` (`schemaVersion: "0.2.0"`).
+3. **The Bridge (`src/worker/` + `src/store/`):**
+   - `src/worker/` runs the Brain in a background browser thread (**Web Worker**) so Chrome never freezes, caches the open package in RAM (`cachedFilesByPath`) for upcoming Phase B/C on-demand operations, and falls back to chunked main-thread execution if `file://` blocks Blob workers.
+   - `src/store/useWorkbenchStore.js` is the app's single **shared memory board** (Zustand v5). Every UI panel reads from and writes to this store.
+4. **The Screen (`src/components/` + `src/App.jsx`):** Thin React 19 UI panels that display whatever sits in `useWorkbenchStore`.
 
-### What Happens When You Drop a `.crx` File (Step-by-Step Trace)
-1. **`App.jsx`** catches the file drop (or file picker click) and calls `analyzeFile(file)` in **`useWorkbenchStore.js`**.
-2. **`useWorkbenchStore.js`** reads the file into raw bytes (`file.arrayBuffer()`) and calls `analyzePackage()` in **`workerClient.js`**.
-3. **`workerClient.js`** sends a quick `PING` to **`analysisWorker.js`** (1.5s timeout). Once it gets `PONG`, it transfers the bytes zero-copy to the worker. (If `PING` fails on `file://`, it calls `runPipeline()` directly on the main thread instead.)
-4. **`runPipeline.js`** runs the 5 engine stages in order:
-   - **`crxUnpacker.js`**: Computes SHA-256 hash, strips the `Cr24` CRX2/CRX3 header to find the ZIP payload, unzips text files via `fflate` (enforcing ZIP-bomb size caps), and logs binary/WASM metadata + first 16 magic hex bytes without decoding binaries as text.
-   - **`manifestAuditor.js`**: Reads `manifest.json` + `_locales/.../messages.json` (resolving `__MSG_*__` names), tags every file with its Chrome execution context (`SW`, `CS_ISOLATED`, `CS_MAIN`, `UI`, `SANDBOX`, `WAR`), follows `<script src="...">` inside HTML pages, and flags risky manifest permissions/CSPs.
-   - **`astAnalyzer.js`**: For each JS file under 2 MB, parses the code into a syntax tree (**AST**) using `acorn` (falling back to `acorn-loose`, then regex if malformed). Pass 1 records `chrome`/`browser` variable aliases and wrapper functions; Pass 2 finds sensitive sinks (`eval`, `fetch`, `chrome.cookies`, etc.), messaging bridges, missing `event.origin` checks, external URLs, and dynamic `executeScript`/`offscreen` targets.
-   - **`runPipeline.js`** applies any dynamically discovered contexts (`executeScript` / `offscreen.createDocument`) back onto those files and endpoints.
-   - **`flowLinker.js`**: Matches message senders to receivers across all 5 Chrome bridge channels by routing key (`type`, `action`, `cmd`, etc.) and grades each flow from `CRITICAL` to `INFO`.
-5. The finished **`AnalysisReport`** travels back to **`useWorkbenchStore.js`**, which auto-checks all non-binary files, estimates Gemini tokens via **`xmlExporter.js`**, and opens `manifest.json`.
-6. The 3 UI panes render automatically:
-   - **`PackageExplorer.jsx`** builds the left folder tree from `report.files`.
-   - **`CodeViewer.jsx`** loads the active file into CodeMirror 6, paints orange/red sink lines + gutter dots, and shows a forensic metadata card if you click a binary/WASM file.
-   - **`TriagePanel.jsx`** displays Flows, Findings, and URLs. Clicking any hop button calls `jumpToLocation(file, line)` in the store, which tells **`CodeViewer.jsx`** to switch files, scroll to that line, and paint it blue.
-   - **`TopBar.jsx`** calls `buildXmlBundle()` → **`xmlExporter.js`** to package the report + checked files into a CDATA-safe `.txt` file for Gemini.
+### What Happens When You Drop a `.crx`, `.zip`, or Unpacked Folder (Step-by-Step Trace)
+1. **`App.jsx`** catches the drop or file/folder picker selection.
+   - For `.crx`/`.zip`: calls `analyzeFile(file)` in **`useWorkbenchStore.js`**.
+   - For unpacked folders: walks directories with a full `readEntries()` loop (bypassing Chromium's 100-entry cap), skips `.git/` and `node_modules/`, reads only the first 16 bytes of binary/WASM files (`file.slice(0, 16)`), and calls `analyzeFolderFiles(descriptors, folderName)`.
+2. **`useWorkbenchStore.js`** forwards the bytes/descriptors + persisted `ignoreGlobs` to **`workerClient.js`**.
+3. **`workerClient.js`** runs a 1.5s `PING`/`PONG` handshake with **`analysisWorker.js`**, then transfers `ArrayBuffer`s zero-copy via `ANALYZE` or `ANALYZE_FOLDER`. (If `file://` blocks workers, it runs `runPipeline()` on the main thread with `yieldToMain: true`.)
+4. **`runPipeline.js`** executes the engine stages in order:
+   - **`crxUnpacker.js`**: Unpacks CRX3/CRX2/ZIP (or normalizes folder descriptors), computes SHA-256 (Web Crypto with pure-JS fallback), enforces ZIP-bomb ceilings, strips UTF-8 BOMs and single top-level wrapper folders, and records binary/WASM magic hex bytes without UTF-8 decoding binaries.
+   - **`manifestAuditor.js`**: Parses `manifest.json` (tolerating JSONC comments/trailing commas or degrading gracefully to `{}`), pretty-prints it so manifest findings point to exact line numbers, resolves `_locales` `__MSG_*__` names, tags file execution contexts (`SW`, `CS_ISOLATED`, `CS_MAIN`, `UI`, `SANDBOX`, `WAR`), follows HTML `<script src>`, flags risky permissions/CSPs/overrides, and records all declared manifest entrypoints.
+   - **`vendorAndEntropy.js`**: Classifies every file for vendor libraries, locales, metadata, lockfiles, repeated generated chunks, custom ignore globs, Shannon entropy (JS > `5.7`), obfuscation patterns (`_0x...`, hex/unicode runs, `fromCharCode`, `eval+atob`), active-capability **Trojan vendor APIs**, and assigns one of the 5 priority groups (`manifest_dnr`, `core_scripts`, `pages_styles`, `vendor`, `noise_assets`).
+   - **`astAnalyzer.js`**: Extracts external URLs from CSS files into `cssUrls`, skips auto-AST on vendor/locale/meta/glob-ignored JS (saving time & noise while keeping Trojan findings), and runs Acorn (+ `acorn-loose` + regex fallback) on custom JS `<= 2.5 MB` to collect sinks, messaging bridges (filtering out `port.postMessage`/`worker.postMessage` noise), URLs, and dynamic `executeScript`/`offscreen` contexts.
+   - **`runPipeline.js` + `flowLinker.js`**: Propagates dynamic contexts back onto files/endpoints, finalizes manifest entrypoint cross-check statuses (`INCLUDED`/`SKIPPED`/`MISSING`), links 1-hop cross-context flows (`CRITICAL`–`INFO`), and sorts findings.
+5. **`analysisWorker.js`** caches `filesByPath` in RAM and returns `AnalysisReport` to **`useWorkbenchStore.js`**, which applies **Core Custom** selection (auto-unchecking binaries, vendors, locales, metadata, and ignored globs), estimates Gemini tokens via **`xmlExporter.js`**, and opens `manifest.json`.
+6. **The 3 UI Panes Render:**
+   - **`TopBar.jsx`**: **Open ▾** menu (`.CRX/.ZIP`, Unpacked Folder, Close Extension), metadata/format/`sha256`/Worker pills, green/amber/red token budget pill, Copy & Download XML.
+   - **`PackageExplorer.jsx`**: 5 priority-ordered sections (`Manifest & DNR` → `Core Scripts` → `Pages & Styles` → `Vendor` [collapsed] → `Locales, Metadata & Assets` [collapsed]), Trojan Vendor alert with `+ Include`, context filter chips, tri-state master checkbox, and collapsible **Rules** drawer.
+   - **`CodeViewer.jsx`**: Read-only CodeMirror 6 viewer with sink/critical/jump highlights, gutter dots, Sink Jump Bar, `Ctrl+F`, and `BinaryForensicCard` for binary/WASM entries.
+   - **`TriagePanel.jsx`**: Manifest Surface summary + **Flows**, **Findings**, and **URLs** tabs with click-to-jump buttons.
 
-### Recommended Order to Read the Codebase
-If you want to read the code from easiest to hardest, open the files in this order:
-1. **`index.html` → `src/main.jsx` → `src/App.jsx`** (see how the page boots and lays out the 3 panes).
-2. **`src/store/useWorkbenchStore.js`** (the central state and every user action in one 170-line file).
-3. **`src/engine/runPipeline.js`** (the master checklist showing the exact order the engine runs).
-4. **`src/engine/crxUnpacker.js` → `manifestAuditor.js` → `flowLinker.js` → `xmlExporter.js`** (clean, self-contained data modules).
-5. **`src/engine/astAnalyzer.js`** (the deepest logic—how JS syntax trees are walked to find sinks and bridges).
-6. **`src/worker/analysisWorker.js` → `src/worker/workerClient.js` → `vite.config.js`** (how the background worker and dual PWA/offline builds work).
-7. **`src/components/TopBar.jsx` → `PackageExplorer.jsx` → `TriagePanel.jsx` → `CodeViewer.jsx`** (`CodeViewer.jsx` is the most complex UI file due to CodeMirror 6's `StateField` decoration API).
-
----
-
-## 3. Project Origin & Architecture Decisions
-- **Discarded Prototype (`crx-reviewer.html`):** Early single-file HTML using CDN UMD scripts (`ace-builds`, `fflate`, `acorn`, `js-beautify`) over `file://`. Replaced because `file://` blocks ES modules and external workers, and manual DOM code does not scale cleanly.
-- **Locked Dual-Output Architecture:** Single modular Vite + React codebase compiling into two outputs:
-  1. **Primary Runtime — HTTPS Static PWA (`npm run build:pwa`):** Hosted on `github.io` / `pages.dev` (confirmed accessible on work network). Caches offline via Workbox Service Worker.
-  2. **Air-Gapped Backup — Single-File Offline HTML (`npm run build:offline`):** Built via `vite-plugin-singlefile` into `dist-offline/index.html` for direct `file://` double-click on locked-down Chromebooks with zero CDNs.
-- **Key Adversarial Audit Decisions (Baked In Before Coding):**
-  - **Dropped `comlink` & `vite-plugin-comlink`:** `vite-plugin-comlink` v3 removed inline worker support, breaking `file://` builds. Replaced with native Promise RPC (`workerClient.js`).
-  - **Mode-Specific CSP:** `connect-src 'none'` breaks Workbox precaching in PWA mode, while `script-src 'self'` blocks inlined scripts in offline mode. Solved by injecting mode-specific CSP via `modeCspPlugin`.
-  - **Opaque-Origin Hashing:** `crypto.subtle` is `undefined` inside `file://` workers; `crxUnpacker.js` falls back automatically to pure-JS SHA-256.
-  - **Strict-Only AST Transforms (v0.2+):** Never pass `acorn-loose` ASTs into `astring` or `eslint-scope` (incomplete/dummy nodes crash both).
+### Recommended Order to Read the Codebase (Easiest → Deepest)
+1. **`index.html` → `src/main.jsx` → `src/utils/safeStorage.js` → `src/App.jsx`** (boot, layout, drag-and-drop & folder traversal).
+2. **`src/store/useWorkbenchStore.js`** (all app state, Core Custom selection logic, and user actions in one place).
+3. **`src/engine/runPipeline.js`** (the master step-by-step checklist of the entire analysis engine).
+4. **`src/engine/crxUnpacker.js` → `vendorAndEntropy.js` → `manifestAuditor.js` → `flowLinker.js` → `xmlExporter.js`** (clean, self-contained data modules).
+5. **`src/engine/astAnalyzer.js`** (deepest engine logic: Acorn AST traversal, `postMessage` disambiguation, sinks, and bridge extraction).
+6. **`src/worker/analysisWorker.js` → `src/worker/workerClient.js` → `vite.config.js`** (background threading, stateful cache, and dual PWA/offline builds).
+7. **`src/components/TopBar.jsx` → `PackageExplorer.jsx` → `TriagePanel.jsx` → `CodeViewer.jsx`** (`CodeViewer.jsx` is the most complex UI file due to CodeMirror 6's `StateField` decorations).
 
 ---
 
-## 4. Environment & Locked Stack
+## 3. Project Origin, Field Test & Architectural Decisions
+
+### Original Prototype & Pre-Build Audit
+- **Discarded Prototype (`crx-reviewer.html`):** Early single-file HTML using CDN UMD scripts (`ace-builds`, `fflate`, `acorn`) over `file://`. Replaced with a single modular Vite + React codebase compiling into two isolated outputs:
+  1. **Primary (`npm run build:pwa`):** HTTPS Static PWA hosted on GitHub Pages with Workbox offline caching.
+  2. **Air-Gapped Backup (`npm run build:offline`):** Single-file `dist-offline/index.html` via `vite-plugin-singlefile` for direct `file://` double-click on locked-down Chromebooks.
+- **Pre-Build Audit Fixes (Baked In):**
+  - Dropped `comlink` / `vite-plugin-comlink` (v3 dropped inline workers) in favor of native Promise RPC (`workerClient.js`).
+  - Mode-specific CSP injected post-bundle (`connect-src 'self'` for PWA Workbox; `connect-src 'none'` + auto-hashed `script-src 'sha256-...'` for offline HTML).
+  - Pure-JS SHA-256 fallback in `crxUnpacker.js` when `crypto.subtle` is absent on opaque `file://` origins.
+  - Strict-only AST transforms: never pass `acorn-loose` ASTs into `astring` or `eslint-scope`.
+
+### v0.1.0 Field Test Findings (Tampermonkey v5.5.1 over `file://`)
+- Confirmed inline IIFE Blob worker boots cleanly over `file://` (green `Worker` badge, 0 CSP errors).
+- Exposed 7 concrete friction points: alphabetical Explorer burying `manifest.json`/`background.js` under `_locales` (`~1.25M` tokens selected by default), unreadable minified `627 KB`/`690 KB` scripts, no `Ctrl+Click` symbol nav, clunky CodeMirror `Ctrl+F`, 59 noisy `INFO` wildcard flows from `port.postMessage` / `port2.postMessage`, giant single-file XML downloads, and an overcrowded 52-chip top Sinks ribbon.
+
+### Legacy Tool Audit (`Extension Audit Packer`) & Locked v0.2 Decisions
+- **Adopted into `v0.2`:** Active-capability Trojan vendor/locale API detector, expanded vendor/locale/lockfile/chunk/obfuscation heuristics, unpacked folder ingestion (`readEntries()` loop) + wrapper-dir & BOM stripping, tolerant pre-formatted `manifest.json` + entrypoint cross-check + extra manifest checks, skipped-CSS URL extraction, expanded AST sinks (`importScripts`, `setUninstallURL`, `navigator.clipboard`, `document.cookie`, `$.ajax`), hybrid `astring` + O(N) `lightFormatJs` formatter fallback, Selection Rules drawer + persistent ignore globs, line-numbered chunked XML with `<file_inventory>` + media-only Base64 stripping + `fflate.zipSync` multi-part `.zip` download, persisted pane splitters, and keyboard shortcuts.
+- **Intentionally Left Behind:** Zero `innerHTML`, no custom DOM code viewer, no sequential `setTimeout` multi-file downloads (blocked on Chromebooks), no 2-pane collapse, no eager full-bundle rebuild on every checkbox toggle, and no legacy AMD `define()` scanner.
+- **Locked Tiered Normalization Budgets (Phase B):**
+  - **Tier 1A (`<= 350 KB` non-vendor JS, `1.5 MB` cumulative cap/package):** Full `acorn` → bottom-up AST deobfuscation → `astring` → re-parse.
+  - **Tier 1B (`350 KB – 1.2 MB` non-vendor JS):** Fast O(N) `lightFormatJs` first (~30–80 ms, zero AST RAM spike) → single `acorn` parse, with 1-click **Deep Deobfuscate (AST)**.
+  - **Tier 2 (`1.2 MB – 2.5 MB`):** Single-pass raw `acorn` + on-demand **Format File** (`NORMALIZE_FILE`).
+  - **Tier 3 (`> 2.5 MB` or vendor):** Skipped auto-AST + Trojan/IOC scan + on-demand **Force Scan** (`FORCE_SCAN_FILE`).
+
+---
+
+## 4. Environment, Git/CI & Locked Stack
 - **Dev Machine:** Windows PowerShell — `C:\Users\potta.rahul\Desktop\crx-security-workbench`
 - **Runtime:** Node `v26.14.0`, npm `11.21.3` (requires Node >= 20.19.0 for Vite 8)
+- **GitHub Repo:** `https://github.com/Rahul-xd/crx-security-workbench` (Public, **Template repository** enabled)
+  - **Live PWA:** `https://rahul-xd.github.io/crx-security-workbench/`
+  - **Rolling Offline HTML:** `https://github.com/Rahul-xd/crx-security-workbench/releases/download/offline-latest/crx-workbench-offline.html`
+  - **Branches / Tags:** `main` (stable deployed), tag `v0.1.0` (frozen baseline), `v0.2-changes` (active dev)
 - **Production Dependencies (`package.json`):**
   - UI & State: `react` ^19.3.1, `react-dom` ^19.3.1, `zustand` ^5.1.0, `lucide-react` ^1.88.0
   - Editor: `codemirror` ^6.0.2, `@codemirror/view` ^6.44.0, `@codemirror/state` ^6.7.6, `@codemirror/commands` ^6.11.2, `@codemirror/language` ^6.13.1, `@codemirror/search` ^6.7.3, `@codemirror/theme-one-dark` ^6.1.3, `@codemirror/lang-javascript` ^6.2.5, `@codemirror/lang-json` ^6.0.2, `@codemirror/lang-html` ^6.4.12, `@codemirror/lang-css` ^6.3.1
-  - Engine: `fflate` ^0.8.2, `acorn` ^8.15.0, `acorn-walk` ^8.3.4, `acorn-loose` ^8.4.0
+  - Engine: `fflate` ^0.8.2, `acorn` ^8.15.0, `acorn-walk` ^8.3.4, `acorn-loose` ^8.4.0 *(Phase B adds `astring`)*
 - **Dev Dependencies:**
   - `vite` ^8.4.0, `@vitejs/plugin-react` ^6.3.0, `tailwindcss` ^4.3.5, `@tailwindcss/vite` ^4.3.5, `vite-plugin-pwa` ^2.0.0, `vite-plugin-singlefile` ^2.3.4
-- **npm Scripts:**
-  - `npm run dev` → `vite`
-  - `npm run build:pwa` → `vite build --mode pwa` (outputs `dist/`)
-  - `npm run build:offline` → `vite build --mode offline` (outputs `dist-offline/index.html`)
-  - `npm run preview` → `vite preview --outDir dist`
+- **npm Scripts:** `dev` (`vite`), `build:pwa` (`vite build --mode pwa`), `build:offline` (`vite build --mode offline`), `preview` (`vite preview --outDir dist`)
 
 ---
 
 ## 5. Locked Architecture Rules & Guardrails
 1. **Zero Exfiltration & Anti-XSS:** 100% client-side execution in browser RAM. Never use `dangerouslySetInnerHTML`.
 2. **Mode-Isolated Dual Builds (`vite.config.js`):**
-   - `pwa` mode: `VitePWA` (`injectRegister: "script"`), `worker.format: "es"`, outputs `dist/`, CSP uses `script-src 'self'`, `connect-src 'self'`, `worker-src 'self' blob:`, `manifest-src 'self'`.
-   - `offline` mode: `viteSingleFile`, `worker.format: "iife"`, outputs `dist-offline/`, strips `<link rel="manifest">`, CSP uses auto-hashed `script-src 'sha256-...'`, `connect-src 'none'`, `worker-src blob:`.
-3. **Worker Virtual Module (`virtual:analysis-worker`):** Resolves to `/src/worker/analysisWorker.js?worker` (dev/pwa) and `/src/worker/analysisWorker.js?worker&inline` (offline). `workerClient.js` enforces a 1.5s `PING`/`PONG` handshake before zero-copy `ArrayBuffer` transfer, falling back to chunked main-thread execution (`yieldToMain: true`) if `file://` blocks Blob workers.
-4. **Offline CSP Script-Tag Safety:** Never put a raw literal closing script tag inside any JS string, regex, or comment so `modeCspPlugin`'s regex never splits early during `build:offline`.
-5. **UI-Free Engine Layer:** `src/engine/` must stay 100% free of React and DOM APIs so it runs identically in Workers, main-thread fallback, and Vitest (v0.3).
-6. **Zustand v5 + React 19 Selector Stability:** Always subscribe with atomic selectors (`useWorkbenchStore((s) => s.field)`) or `useShallow`; precompute derived objects (`tokenStats`) inside store mutations so selectors never return fresh object literals.
-7. **CodeMirror 6 Safety:** Clamp all AST line numbers to `[1, doc.lines]`, deduplicate per line, sort strictly ascending before `RangeSetBuilder`, destroy `EditorView` cleanly on unmount/mode swap, and track loaded files by object reference (`activeFile`) rather than path string.
-8. **CodeMirror CSS Contract (`src/index.css`):** `.cm-sink-line`, `.cm-critical-line`, `.cm-jump-line`, `.cm-sink-gutter`, `.cm-sink-dot`, `.cm-sink-dot-critical`.
+   - `pwa` mode: `VitePWA` (`injectRegister: "script"`), `worker.format: "es"`, `dist/`, CSP `script-src 'self'`, `connect-src 'self'`, `worker-src 'self' blob:`, `manifest-src 'self'`.
+   - `offline` mode: `viteSingleFile`, `worker.format: "iife"`, `dist-offline/`, strips `<link rel="manifest">`, CSP `script-src 'sha256-...'`, `connect-src 'none'`, `worker-src blob:`.
+3. **Worker Virtual Module & Stateful Cache:** `virtual:analysis-worker` resolves to `/src/worker/analysisWorker.js?worker` (dev/pwa) and `?worker&inline` (offline). `workerClient.js` enforces a 1.5s `PING`/`PONG` handshake before zero-copy transfer, falls back to chunked main-thread execution on blocked `file://` environments, and mirrors `cachedFilesByPath` / `CLOSE_PACKAGE` cleanup in both worker and fallback modes.
+4. **Offline CSP Script-Tag Safety:** Never put a raw literal closing script tag inside any JS string, regex, or comment so `modeCspPlugin`'s regex never terminates early during `build:offline`.
+5. **Safe Persistence (`safeStorage.js`):** All `localStorage` reads/writes use `crx_wb_` prefix with `try/catch` and an in-memory fallback for restricted `file://` profiles. Never persist untrusted extension data.
+6. **UI-Free Engine Layer:** `src/engine/` must stay 100% free of React and DOM imports.
+7. **Zustand v5 + React 19 Selector Stability:** Subscribe with atomic selectors (`useWorkbenchStore((s) => s.field)`) or `useShallow`; precompute derived objects (`tokenStats`) inside store mutations.
+8. **CodeMirror 6 & Explorer State Safety:** Clamp AST lines to `[1, doc.lines]`, deduplicate/sort ascending before `RangeSetBuilder`, destroy `EditorView` cleanly on unmount/mode swap, track loaded files by object reference (`activeFile`), and manage collapsible Explorer sections via React state (not controlled `<details open={...}>`).
+9. **CodeMirror CSS Contract (`src/index.css`):** `.cm-sink-line`, `.cm-critical-line`, `.cm-jump-line`, `.cm-sink-gutter`, `.cm-sink-dot`, `.cm-sink-dot-critical`.
 
 ---
 
 ## 6. Complete File Tree & Module Exports
 
-### Root & Styles (Batch 1)
-- `.gitignore` — Excludes `node_modules/`, `dist/`, `dist-offline/`, `.vite/`, `*.log`.
+### Root, CI & Styles
+- `.gitignore` — Excludes `node_modules/`, `dist/`, `dist-offline/`, `.vite/`, `*.log`, `crx-workbench-offline.html`, `*.crx`, `*.zip`, `*_gemini_bundle.txt`, `.env*`, OS clutter.
+- `.github/workflows/deploy.yml` — Auto-builds & deploys GitHub Pages PWA + uploads `crx-workbench-offline.html` to rolling `offline-latest` GitHub Release on pushes to `main`.
 - `PROJECT_STATE.md` — Single source of truth for architecture, contracts, fixes, and reading guide.
-- `package.json` — Scripts and aligned dependencies.
-- `vite.config.js` — `virtual:analysis-worker`, mode-isolated PWA/SingleFile plugins, post-order CSP injector.
-- `index.html` — Dark shell with inline SVG data-URI favicon (CSP injected at build time).
-- `src/index.css` — Tailwind v4 import, dark scrollbars, CodeMirror highlight/gutter classes.
+- `package.json`, `vite.config.js`, `index.html`, `src/index.css`.
 
-### Pure Analysis Engine & Worker RPC (Batch 2)
+### Browser Utilities
+- `src/utils/safeStorage.js`
+  - `isLocalStorageAvailable()`, `storageGet(key, fallback?)`, `storageSet(key, value)`, `storageRemove(key)`, `storageGetJson(key, fallback?)`, `storageSetJson(key, value)`
+
+### Pure Analysis Engine & Worker RPC
 - `src/engine/crxUnpacker.js`
   - `UNPACK_LIMITS` (`10 MB` header, `80 MB` total unzipped, `5 MB` single text, `10 MB` binary magic cap, `10,000` entries)
-  - `sha256Hex(bufferOrBytes): Promise<string>`
-  - `unpackCrx(arrayBuffer): Promise<{ format, sha256, packageBytes, entries }>`
+  - `sha256Hex(bufferOrBytes)`, `stripBom(text)`, `isTextExtension(filePath)`, `stripCommonWrapperDir(entries)`
+  - `unpackCrx(arrayBuffer)` → `{ format, sha256, packageBytes, strippedWrapperDir, entries }`
+  - `prepareFolderEntries(rawFolderEntries)` → `{ format: "FOLDER", sha256, packageBytes, strippedWrapperDir, entries }`
+- `src/engine/vendorAndEntropy.js`
+  - `DEFAULT_IGNORE_GLOBS` (`"*.map, _metadata/**, package-lock.json, yarn.lock, pnpm-lock.yaml"`)
+  - `isMetaPath(path)`, `isLocalePath(path)`, `isVendorDirPath(path)`, `isVendorFilePath(path)`, `detectRepeatedChunkPaths(allPaths)`
+  - `computeShannonEntropy(text)`, `detectObfuscation(text)`, `detectTrojanApis(content)`
+  - `parseIgnoreGlobs(globInput)`, `matchesIgnoreGlobs(filePath, compiledGlobs)`
+  - `classifyFile(entry, { repeatedChunkPaths, compiledGlobs })`, `assignPriorityGroup(file, dnrRuleSet)`
 - `src/engine/manifestAuditor.js`
-  - `normalizePath(rawPath)`, `resolveRelativePath(baseHtmlPath, refPath)`, `resolveLocaleMessage(rawValue, localeMessages)`, `propagateHtmlScriptContexts(htmlPath, htmlContent, contexts, contextMap)`, `auditManifest(manifest, rawEntries)`
+  - `normalizePath(rawPath)`, `resolveRelativePath(baseHtmlPath, refPath)`, `parseAndFormatManifest(rawContent)`, `findManifestKeyLine(formattedManifestText, topLevelKey, valueHint?)`
+  - `resolveLocaleMessage(rawValue, localeMessages)`, `propagateHtmlScriptContexts(htmlPath, htmlContent, contexts, contextMap)`, `auditManifest(manifest, rawEntries, formattedManifestText)`
 - `src/engine/astAnalyzer.js`
-  - `analyzeJavaScriptFile(filePath, code, primaryContext)`
+  - `analyzeJavaScriptFile(filePath, code, primaryContext)` (includes receiver + 2nd-arg-shape `isWindowPostMessageCall` filter and expanded sinks)
+  - `extractUrlsFromCss(filePath, cssContent, primaryContext)`
 - `src/engine/flowLinker.js`
   - `linkCrossContextFlows(endpoints)`
 - `src/engine/xmlExporter.js`
   - `estimateTokens(text)`, `estimateSelectedTokens(report, selectedPaths)`, `exportGeminiXml(report, options)`
 - `src/engine/runPipeline.js`
-  - `runPipeline(arrayBuffer, options)`
-- `src/worker/analysisWorker.js` — Handles `PING` -> `PONG` and `ANALYZE` -> `PROGRESS`/`RESULT`/`ERROR`.
+  - `runPipeline(input, options)` — accepts archive `ArrayBuffer` or `{ kind: "folder", folderName, entries }` + `{ fileName, ignoreGlobs, onProgress, yieldToMain }`
+- `src/worker/analysisWorker.js`
+  - Handles `PING` -> `PONG`, `CLOSE_PACKAGE` -> `CLOSED`, `ANALYZE` & `ANALYZE_FOLDER` -> `PROGRESS`/`RESULT`/`ERROR`; maintains `cachedFilesByPath`.
 - `src/worker/workerClient.js`
-  - `analyzePackage(arrayBuffer, options)`, `terminateAnalysisWorker()`
+  - `analyzePackage(arrayBuffer, options)`, `analyzeFolder(entries, options)`, `closePackage()`, `getFallbackCachedPackage()`, `terminateAnalysisWorker()`
 
-### Store & 3-Pane Workbench UI (Batch 3)
+### Store & 3-Pane Workbench UI
 - `src/store/useWorkbenchStore.js`
-  - Export: `useWorkbenchStore`
-  - State: `report`, `runtime`, `isAnalyzing`, `progress`, `error`, `selectedPaths`, `tokenStats`, `activePath`, `jumpTarget`, `rightTab`, `fileFilter`
-  - Actions: `analyzeFile(file)`, `clearError()`, `setActivePath(path)`, `jumpToLocation(path, line)`, `setRightTab(tab)`, `setFileFilter(value)`, `toggleFileSelection(path)`, `selectAllText()`, `selectFlowsAndFindings()`, `selectNone()`, `buildXmlBundle()`
+  - Exports: `useWorkbenchStore`, `DEFAULT_SELECTION_RULES`
+  - State: `report`, `runtime`, `isAnalyzing`, `progress`, `error`, `selectedPaths`, `tokenStats`, `activePath`, `jumpTarget`, `rightTab`, `fileFilter`, `contextFilter`, `includedOnly`, `ignoreGlobs`, `selectionRules`
+  - Actions: `analyzeFile(file)`, `analyzeFolderFiles(entries, folderName)`, `closeCurrentPackage()`, `setError(msg)`, `clearError()`, `setActivePath(path)`, `jumpToLocation(path, line)`, `setRightTab(tab)`, `setFileFilter(val)`, `setContextFilter(ctx)`, `setIncludedOnly(val)`, `setIgnoreGlobs(val)`, `updateSelectionRules(patch)`, `toggleFileSelection(path)`, `setVisibleSelection(paths, checked)`, `selectCoreCustom()`, `selectFlowsAndFindings()`, `selectAllText()`, `selectNone()`, `includeTrojanVendors()`, `buildXmlBundle()`
 - `src/main.jsx` — React 19 `StrictMode` root mount.
-- `src/App.jsx` — 3-pane layout, global drag-and-drop overlay, progress bar, error banner, empty upload dropzone, worker unmount cleanup.
-- `src/components/TopBar.jsx` — Upload button, package metadata + click-to-copy SHA-256 + Worker/Fallback badge, live token counter, Copy XML (with `file://` clipboard fallback), Download XML (`.txt`).
-- `src/components/PackageExplorer.jsx` — `<details>` folder tree, context/BIN/WASM/parseMode/sink badges, path search, *All Text* / *Flows & Findings* / *None* presets.
+- `src/App.jsx` — 3-pane workbench shell, archive + unpacked-folder drag-and-drop (`readEntries()` loop, `file.slice(0, 16)`, `.git`/`node_modules` skip), empty dropzone with archive & folder buttons, worker cleanup.
+- `src/components/TopBar.jsx` — **Open ▾** popover (`.CRX/.ZIP`, Unpacked Folder, Close Extension), `FOLDER`/archive metadata pill + click-to-copy SHA-256 + Worker/Fallback badge, green/amber/red token pill, Copy & Download XML.
+- `src/components/PackageExplorer.jsx` — 5 priority-ordered React-state sections (`Manifest & DNR`, `Core Scripts`, `Pages & Styles`, `Vendor Libraries`, `Locales, Metadata & Assets`), Trojan Vendor alert banner (`+ Include`), collapsible **Rules** drawer + persisted ignore globs, context filter chips, `Included Only`, and tri-state master checkbox.
 - `src/components/CodeViewer.jsx` — Read-only CodeMirror 6 viewer (`oneDark`, JS/TS/JSON/HTML/CSS modes, `Ctrl+F`, `StateField` line highlights + gutter dots, scrollable Sink Jump Bar, click-to-jump), `BinaryForensicCard`, 5 MB oversized text guard.
-- `src/components/TriagePanel.jsx` — Manifest Surface summary + tabbed **Flows** (risk filter pills + `FROM`/`TO` jumps), **Findings**, and **URLs** inspector.
+- `src/components/TriagePanel.jsx` — Manifest Surface summary + tabbed **Flows**, **Findings**, and **URLs** inspector *(scheduled for Phase C upgrades)*.
 
 ---
 
-## 7. Data Contract (`AnalysisReport` — `schemaVersion: "0.1.0"`)
-- `schemaVersion`: `"0.1.0"`
+## 7. Data Contract (`AnalysisReport` — `schemaVersion: "0.2.0"`)
+- `schemaVersion`: `"0.2.0"`
 - `runtime`: `"worker" | "main-thread-fallback"`
-- `metadata`: `{ fileName, format, sha256, packageBytes, name, rawName, description, version, manifestVersion, defaultLocale, permissions[], optionalPermissions[], hostPermissions[], externallyConnectable, contentScriptMatches[], dnrRulePaths[] }`
-- `manifest`: raw parsed `manifest.json` object
-- `files[]`: `{ path, isBinary, isWasm, bytes, compressedBytes, magicHex, content (string|null), skippedReason (string|null), contexts[], parseMode ("strict"|"loose"|"regex-fallback"|"skipped-size"|"non-js"|"binary"), sinks[] }`
+- `metadata`: `{ fileName, format ("CRX3"|"CRX2"|"ZIP"|"FOLDER"), sha256, packageBytes, strippedWrapperDir (string|null), manifestParseStatus ("strict"|"relaxed"|"failed"|"missing"), name, rawName, description, version, manifestVersion, defaultLocale, permissions[], optionalPermissions[], hostPermissions[], optionalHostPermissions[], externallyConnectable, chromeSettingsOverrides, contentScriptMatches[], dnrRulePaths[], manifestEntrypoints[] }`
+  - `manifestEntrypoint`: `{ path, role, manifestLine, exists, status ("INCLUDED"|"SKIPPED"|"MISSING") }`
+- `manifest`: raw parsed `manifest.json` object (or `{}` if missing/malformed)
+- `files[]`: `{ path, isBinary, isWasm, bytes, compressedBytes, magicHex, content (string|null), rawContent (string|null), skippedReason (string|null), contexts[], parseMode ("strict"|"loose"|"regex-fallback"|"skipped-size"|"skipped-vendor"|"skipped-noise"|"non-js"|"binary"), sinks[], isVendor, isLocale, isMeta, isIgnoredByGlob, noiseReason (string|null), entropy, highEntropy, isObfuscated, obfuscationReasons[], hasTrojanApi, trojanMatches[], priorityGroup ("manifest_dnr"|"core_scripts"|"pages_styles"|"vendor"|"noise_assets") }`
   - `sink`: `{ line, column, label, category ("RHC/EVAL"|"CHROME_API"|"NETWORK"|"DOM"|"BRIDGE"), severity, snippet }`
 - `endpoints[]`: `{ id, file, line, column, context, channel, role ("sender"|"receiver"), api, keys[], nearbySinks[], snippet }`
 - `flows[]`: `{ id, channel, key, risk ("CRITICAL"|"HIGH"|"MEDIUM"|"INFO"), reason, sender, receiver }`
 - `findings[]`: `{ id, severity ("CRITICAL"|"HIGH"|"MEDIUM"|"LOW"), ruleId, file, line, context, message }`
 - `urls[]`: `{ url, file, line, context }`
-- `stats`: `{ totalEntries, textFiles, binaryFiles, wasmFiles, jsFilesParsed, looseFallbacks, skippedOversizedJs, durationMs }`
+- `cssUrls[]`: `{ url, file, line, context }`
+- `stats`: `{ totalEntries, textFiles, binaryFiles, wasmFiles, vendorFiles, localeFiles, trojanVendorFiles, obfuscatedFiles, jsFilesParsed, looseFallbacks, skippedOversizedJs, skippedVendorJs, cssUrlCount, durationMs }`
 
-### Active Edge-Case Guards in v0.1.0
-- **ZIP-bomb double verification:** Checks both declared `originalSize` and actual inflated `byteLength`; flags NUL bytes in misnamed text files and WASM magic `00 61 73 6D`.
-- **Wildcard flow cap:** Skips wildcard-only `storage` links and caps `*` -> `*` edges to 8 per receiver across distinct contexts.
-- **Dynamic context propagation:** Updates target file contexts from `chrome.scripting.executeScript`, `chrome.tabs.executeScript`, and `chrome.offscreen.createDocument` (including HTML `<script src>` inside offscreen pages).
-- **2 MB auto-AST cap:** JS files over 2 MB are marked `skipped-size` with a `LOW` finding.
+### Active Edge-Case Guards
+- **ZIP-bomb & folder limits:** Enforces byte ceilings on declared + actual inflated sizes and folder traversals; flags NUL bytes and WASM magic `00 61 73 6D`.
+- **Wildcard flow cap:** Skips wildcard-only `storage` links and caps `*` -> `*` edges at 8 per receiver across distinct contexts.
+- **`postMessage` noise filtering:** Excludes `port`/`port1`/`port2`/`worker`/`broadcastChannel.postMessage` and requires a `targetOrigin`-shaped 2nd arg for ambiguous receivers.
+- **2.5 MB auto-AST cap & vendor skip:** Custom JS `> 2.5 MB` is marked `skipped-size`; vendor/locale/meta/glob-ignored JS skips auto-AST while still running active-capability Trojan API detection.
 - **Monotonic run & jump counters:** `activeRunCounter` blocks stale worker callbacks; `jumpTarget.nonce` lets repeated clicks on the same `(file, line)` re-center CodeMirror.
 
 ---
 
 ## 8. Errors, Issues & All Manual Fixes Log
 
-### Setup & Environment Issues Resolved
-- **PowerShell execution policy:** Enabled local npm scripts via `Set-ExecutionPolicy -ExecutionPolicy RemoteSigned -Scope CurrentUser`.
-- **`npm install` `ENOENT` on `package.json`:** Folder initially contained only `src/` and a stray 101-byte `package-lock.json`. Removed lockfile, created `src` subfolders via PowerShell `New-Item`, saved Batch 1 files, and installed 385 packages cleanly.
-- **`npm audit` 4 moderate warnings (`glob` / `minimatch`):** Build-time only inside `vite-plugin-pwa` → `workbox-build` (`devDependencies`); never bundled into the browser app. **Never run `npm audit fix --force`** (downgrading `vite-plugin-pwa` to `1.1.0` breaks Vite 8).
+### Setup, Environment & CI Issues Resolved
+- **PowerShell script policy:** Enabled local npm scripts via `Set-ExecutionPolicy -ExecutionPolicy RemoteSigned -Scope CurrentUser`.
+- **`npm install` `ENOENT`:** Cleaned stray 101-byte `package-lock.json`, created `src/*` folders, saved Batch 1 files, installed 385 packages cleanly.
+- **`npm audit` 4 moderate warnings (`glob` / `minimatch`):** Build-time only inside `vite-plugin-pwa` → `workbox-build`. **Never run `npm audit fix --force`** (downgrading `vite-plugin-pwa` breaks Vite 8).
+- **GitHub Pages initial 404 & Node 20 Actions warning:** Enabled **Settings → Pages → Source: GitHub Actions** and re-ran deployment; Actions v4/v5 run cleanly (optional upgrade to Node 24 native actions available anytime).
 
 ### Manual Code Fixes Applied (Do Not Revert)
-1. **`src/index.css`:** Fixed malformed `- {` selector (Markdown bullet typo) to `* {` so Tailwind CSS v4 compiles cleanly.
-2. **`vite.config.js` (`modeCspPlugin`):** Changed `generateBundle` to `generateBundle: { order: "post", handler(_outputOptions, bundle) { ... } }` so SHA-256 script hashing runs *after* `vite-plugin-singlefile`'s post-order inlining hook.
-3. **`vite.config.js` (`analysisWorkerVirtualPlugin`):** Removed unused `path`/`fileURLToPath` imports and switched the virtual worker import to root-relative `"/src/worker/analysisWorker.js"` to avoid Windows `C:/` URL-scheme errors in Vite 8 / Rolldown.
-4. **`src/engine/astAnalyzer.js` (`window.postMessage` detection):** `normalizeApi()` strips `"window."`/`"self."`/`"globalThis."`, turning `window.postMessage()` into `"postMessage"`. Updated `detectWrapperBody()` and Section D (`Window postMessage Bridge`) to match `api === "postMessage"` alongside `"window.postMessage"` and `".postMessage"`.
-5. **`src/components/CodeViewer.jsx` (stale file bug on 2nd upload):** Changed `loadedFileRef.current !== activeFile.path` to `loadedFileRef.current !== activeFile` (object reference check) so uploading a second extension refreshes `manifest.json` instead of showing the previous extension's manifest.
-6. **`src/store/useWorkbenchStore.js` (stale jump highlight):** Updated `setActivePath()` to clear `jumpTarget: null` so manually clicking a file in Package Explorer does not re-scroll to an earlier jump line.
-7. **`src/components/TopBar.jsx` (download reliability on `file://`):** Wrapped `URL.revokeObjectURL(url)` in `setTimeout(() => URL.revokeObjectURL(url), 1000)` inside `handleDownloadXml` so local downloads never cancel prematurely.
+1. **`src/index.css`:** Fixed malformed `- {` selector to `* {` for Tailwind CSS v4.
+2. **`vite.config.js` (`modeCspPlugin`):** Changed `generateBundle` to `generateBundle: { order: "post", handler(...) }` so SHA-256 hashing runs *after* `vite-plugin-singlefile`.
+3. **`vite.config.js` (`analysisWorkerVirtualPlugin`):** Switched virtual worker import to root-relative `"/src/worker/analysisWorker.js"` to avoid Windows `C:/` URL-scheme errors.
+4. **`src/engine/astAnalyzer.js` (`window.postMessage` detection):** Updated `detectWrapperBody` and Section D to handle normalized `"postMessage"` (later hardened in Phase A with `isWindowPostMessageCall()`).
+5. **`src/components/CodeViewer.jsx` (stale file on 2nd upload):** Changed `loadedFileRef.current !== activeFile.path` to object reference comparison (`loadedFileRef.current !== activeFile`).
+6. **`src/store/useWorkbenchStore.js` (stale jump highlight):** Updated `setActivePath()` to clear `jumpTarget: null`.
+7. **`src/components/TopBar.jsx` (`file://` download reliability):** Wrapped `URL.revokeObjectURL(url)` in `setTimeout(() => URL.revokeObjectURL(url), 1000)`.
+8. **`src/engine/vendorAndEntropy.js` & `src/engine/runPipeline.js` (entropy false alarms):** Raised `HIGH_ENTROPY_THRESHOLD` from `5.4` to `5.7` and scoped `highEntropy` and `OBFUSCATED_OR_HIGH_ENTROPY` findings strictly to JS files (`!isVendor && !isLocale && !isMeta`) so CSS/SVG base64 assets and normal minified JS don't false-alarm.
+9. **`src/components/PackageExplorer.jsx` (`<details>` snap-shut bug):** Replaced controlled native `<details open={...}>` with React `useState` (`openSections` + `FolderGroup`) so clicking files or checkboxes inside **Vendor Libraries** or **Locales, Metadata & Assets** never snaps sections shut on re-render.
+10. **`src/store/useWorkbenchStore.js` (live glob re-grouping):** Imported `assignPriorityGroup` and recomputed `priorityGroup` inside `setIgnoreGlobs()` so newly ignored/unignored files move between Explorer sections immediately.
 
 ---
 
-## 9. Milestone Roadmap
-- **v0.1.0 (Complete & Tagged):** Verified end-to-end prototype on `dev`, `build:pwa`, and `build:offline` (`file://`), ready to use as a reusable GitHub Template and CI/CD baseline.
-- **v0.1.x (Real-World Bug/UX Pass):** Track problems spotted during live office Chromebook testing in `CHANGES.md` and patch on branch `v0.2-changes`.
-- **v0.2:** `astNormalizer.js` (custom 50-line bottom-up transformer + `astring`, strict-only `<= 500 KB`), `vendorAndEntropy.js` (library auto-uncheck + Shannon entropy + 3-tier size caps), MV3 `declarativeNetRequest` static JSON ruleset auditor, global cross-file regex/literal search, canonical Normalized vs. Raw line orientation.
-- **v0.3:** `eslint-scope` + `eslint-visitor-keys` (`ranges: true`, `ecmaVersion: 2024`, strict-only + fallback), multi-hop flow chain stitching (`CS_MAIN → CS_ISOLATED → SW`), Vitest security fixture suite (`tests/engine.test.js`).
-- **v1.0:** CodeMirror minimap risk ticks & inline flow jump widgets, `ExportModal.jsx` with Gemini review prompt prependers, full PWA offline audit, automated CI test gate on every push.
+## 9. Unified Milestone Roadmap
+- **v0.1.0 (Complete, Tagged & Deployed):** Working vertical slice verified across `dev`, `build:pwa`, and `build:offline` (`file://`), live on GitHub Pages + rolling Release.
+- **v0.2 (Active on `v0.2-changes`):**
+  - **Phase A (Complete & Verified):** Smart ingestion (folders, BOM/wrapper strip), `safeStorage.js`, `vendorAndEntropy.js` + Trojan vendor check, tolerant pre-formatted manifest auditor + entrypoint cross-check, `port.postMessage` fix + expanded sinks, stateful worker cache, Core Custom default selection, Priority-Grouped Explorer.
+  - **Phase B (Next Up):** Install `astring`; build `src/engine/astNormalizer.js` (Tier 1A `<= 350 KB` bottom-up AST deobfuscator + `astring`, Tier 1B `350 KB–1.2 MB` `lightFormatJs` + single Acorn parse, Tier 2/3 caps); add `NORMALIZE_FILE` & `FORCE_SCAN_FILE` worker RPCs; add `Formatted / Raw Original` canonical toggle, `Wrap`, and `Copy File` in `CodeViewer.jsx`.
+  - **Phase C:** Custom dark CodeMirror `Ctrl+F` panel (`X / Y` match count capped at `1000+`, `Aa`, `.*`, `\b`), collapsible category-grouped Sinks drawer (replacing overflowing top bar), persisted draggable pane splitters, analyst keyboard shortcuts (`/`, `[`, `]`, `↑`/`↓`, `Space`, `Esc`), MV3 `declarativeNetRequest` static JSON ruleset auditor (pre-formatted JSON for exact rule lines), Worker-backed `globalSearch.js` (`SEARCH_FILES`), and `TriagePanel.jsx` upgrades (**Search** tab, `"This File"` Flows filter, Manifest Entrypoint cross-check, Skipped-CSS URLs).
+  - **Phase D:** Line-numbered priority-ordered chunked Gemini XML exporter (`xmlExporter.js`) with `<file_inventory>`, strict media-only Base64 stripping, boundary-aware file splitting, `fflate.zipSync` (`level: 1`) multi-part `.zip` packager, and `ExportModal.jsx` (chunk preview, prompt prependers, per-part Copy, `.txt`/`.zip` download).
+- **v0.3:** `eslint-scope` + `eslint-visitor-keys` (`ranges: true`, `ecmaVersion: 2024`, strict-only + fallback), `Ctrl+Click` Go-to-Definition & Find References, multi-hop flow chain stitching (`CS_MAIN → CS_ISOLATED → SW`), clickable inline CodeMirror flow jump widgets, and Vitest security fixture suite (`tests/engine.test.js`).
+- **v1.0:** `@replit/codemirror-minimap` risk ticks, lazy image/SVG previews with pixel dimensions in `BinaryForensicCard`, optional Light/Dark theme switcher, and `npx vitest run` CI gate in `.github/workflows/deploy.yml`.
 
 ---
 
 ## 10. Complete Change Log
-- **2026-12-05 — Architecture & Adversarial Audit:** Pivoted from hand-coded `file://` HTML to Vite PWA + compiled offline HTML dual build; resolved 7 pre-build failure points (native Worker RPC, dual CSP, opaque SHA-256, AST fallbacks, tiered caps, DNR/binary/search essentials).
-- **2026-12-05 — v0.1 Batch 1:** Created project scaffold and base config (`package.json`, `vite.config.js`, `index.html`, `src/index.css`); resolved PowerShell execution policy and `ENOENT` setup issues; applied Fixes #1 and #2; verified `npm install`.
-- **2026-12-05 — v0.1 Batch 2:** Implemented 6 pure engine modules and 2 Web Worker RPC files (`crxUnpacker`, `manifestAuditor`, `astAnalyzer`, `flowLinker`, `xmlExporter`, `runPipeline`, `analysisWorker`, `workerClient`); applied Fixes #3 and #4.
-- **2026-12-05 — v0.1 Batch 3 & Verification:** Implemented Zustand v5 store and React 19 3-pane CodeMirror 6 UI (`useWorkbenchStore`, `main`, `App`, `TopBar`, `PackageExplorer`, `CodeViewer`, `TriagePanel`); applied Fixes #5, #6, and #7; verified working cleanly across `npm run dev`, `npm run build:pwa` + `preview`, and `npm run build:offline` (`file://`).
+- **2026-12-05 — Architecture & Adversarial Audit:** Pivoted to Vite PWA + offline single-file dual build; resolved 7 pre-build failure points.
+- **2026-12-05 — v0.1.0 (Batches 1–3, Tag & CI/CD):** Built and verified complete end-to-end vertical slice across `dev`, `build:pwa`, and `build:offline` (`file://`); applied Fixes #1–#7; updated `.gitignore`, tagged `v0.1.0`, enabled Template repository, and deployed `.github/workflows/deploy.yml` (GitHub Pages + rolling offline HTML Release).
+- **2026-12-06 — Field Test & Legacy Audit:** Field-tested `v0.1.0` on Tampermonkey v5.5.1 over `file://`, audited legacy `Extension Audit Packer`, and locked the unified 4-phase `v0.2` architecture on branch `v0.2-changes`.
+- **2026-12-06 — v0.2 Phase A Complete (Batches A1–A2):** Implemented `safeStorage.js`, `vendorAndEntropy.js`, unpacked folder ingestion + BOM/wrapper stripping, pre-formatted tolerant `manifestAuditor.js`, `port.postMessage` filter + expanded sinks, stateful Worker/fallback cache, Core Custom default selection, and Priority-Grouped `PackageExplorer.jsx`; applied Fixes #8–#10; verified cleanly in `dev`, `build:pwa`, and `build:offline` (`file://`).

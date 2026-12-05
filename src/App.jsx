@@ -1,11 +1,169 @@
 import { useCallback, useEffect, useRef, useState } from "react";
-import { Upload, Shield, X, RefreshCw } from "lucide-react";
+import { Upload, FolderOpen, Shield, X, RefreshCw } from "lucide-react";
 import { useWorkbenchStore } from "./store/useWorkbenchStore.js";
 import { terminateAnalysisWorker } from "./worker/workerClient.js";
+import { UNPACK_LIMITS, isTextExtension } from "./engine/crxUnpacker.js";
 import TopBar from "./components/TopBar.jsx";
 import PackageExplorer from "./components/PackageExplorer.jsx";
 import CodeViewer from "./components/CodeViewer.jsx";
 import TriagePanel from "./components/TriagePanel.jsx";
+
+const SKIP_TRAVERSAL_DIR_NAMES = new Set([".git", "node_modules"]);
+const SKIP_TRAVERSAL_PATH_RE = /(?:^|\/)(?:\.git|node_modules)\//i;
+const ARCHIVE_EXT_RE = /\.(crx|zip)$/i;
+const WASM_EXT_RE = /\.wasm$/i;
+
+function bytesToMagicHex(arrayBuffer) {
+  const bytes = new Uint8Array(arrayBuffer);
+  const count = Math.min(bytes.byteLength, 16);
+  const parts = [];
+  for (let i = 0; i < count; i++) {
+    parts.push(bytes[i].toString(16).padStart(2, "0").toUpperCase());
+  }
+  return parts.join(" ");
+}
+
+function readAllDirectoryEntries(dirEntry) {
+  return new Promise((resolve, reject) => {
+    const reader = dirEntry.createReader();
+    const collected = [];
+
+    const readNextBatch = () => {
+      reader.readEntries(
+        (batch) => {
+          if (!batch || batch.length === 0) {
+            resolve(collected);
+            return;
+          }
+          for (let i = 0; i < batch.length; i++) {
+            collected.push(batch[i]);
+          }
+          // Loop until Chromium returns an empty batch (bypasses the 100-entry readEntries cap)
+          readNextBatch();
+        },
+        (err) => reject(err)
+      );
+    };
+
+    readNextBatch();
+  });
+}
+
+function fileEntryToFile(fileEntry) {
+  return new Promise((resolve, reject) => {
+    fileEntry.file(resolve, reject);
+  });
+}
+
+async function buildFolderDescriptor(relPath, file, counters) {
+  counters.entryCount += 1;
+  if (counters.entryCount > UNPACK_LIMITS.MAX_ENTRIES) {
+    throw new Error(`Folder exceeds maximum entry limit (${UNPACK_LIMITS.MAX_ENTRIES}).`);
+  }
+
+  const size = Number(file.size) || 0;
+  counters.totalBytes += size;
+  if (counters.totalBytes > UNPACK_LIMITS.MAX_TOTAL_UNZIPPED) {
+    throw new Error("Folder exceeds 80 MB total safety limit.");
+  }
+
+  const isWasm = WASM_EXT_RE.test(relPath);
+  const isText = isTextExtension(relPath);
+
+  if (!isText || isWasm) {
+    // Only read the first 16 bytes for binary/WASM assets so large media never floods RAM
+    let magicHex = "";
+    if (size > 0) {
+      const sliceBuf = await file.slice(0, 16).arrayBuffer();
+      magicHex = bytesToMagicHex(sliceBuf);
+    }
+    return {
+      path: relPath,
+      bytes: size,
+      isBinary: true,
+      isWasm: isWasm || magicHex.startsWith("00 61 73 6D"),
+      magicHex,
+      buffer: null,
+      skippedReason: null,
+    };
+  }
+
+  if (size > UNPACK_LIMITS.MAX_SINGLE_TEXT_BYTES) {
+    return {
+      path: relPath,
+      bytes: size,
+      isBinary: false,
+      isWasm: false,
+      magicHex: "",
+      buffer: null,
+      skippedReason: "exceeds_single_text_limit",
+    };
+  }
+
+  const buffer = await file.arrayBuffer();
+  return {
+    path: relPath,
+    bytes: size,
+    isBinary: false,
+    isWasm: false,
+    magicHex: "",
+    buffer,
+    skippedReason: null,
+  };
+}
+
+async function collectFromFileSystemEntries(rootEntries) {
+  const descriptors = [];
+  const counters = { entryCount: 0, totalBytes: 0 };
+
+  const walkEntry = async (entry, prefix) => {
+    if (!entry) return;
+    if (entry.isDirectory) {
+      if (SKIP_TRAVERSAL_DIR_NAMES.has(entry.name)) return;
+      const nextPrefix = prefix ? `${prefix}/${entry.name}` : entry.name;
+      const children = await readAllDirectoryEntries(entry);
+      for (const child of children) {
+        await walkEntry(child, nextPrefix);
+      }
+      return;
+    }
+
+    if (entry.isFile) {
+      const relPath = prefix ? `${prefix}/${entry.name}` : entry.name;
+      if (SKIP_TRAVERSAL_PATH_RE.test(relPath)) return;
+      const file = await fileEntryToFile(entry);
+      const descriptor = await buildFolderDescriptor(relPath, file, counters);
+      descriptors.push(descriptor);
+    }
+  };
+
+  for (const entry of rootEntries) {
+    await walkEntry(entry, "");
+  }
+
+  return descriptors;
+}
+
+async function collectFromFileList(fileList) {
+  const descriptors = [];
+  const counters = { entryCount: 0, totalBytes: 0 };
+  let folderName = "unpacked-extension";
+
+  const files = Array.from(fileList || []);
+  for (const file of files) {
+    const rawRel = (file.webkitRelativePath || file.name || "").replace(/\\/g, "/");
+    if (!rawRel || SKIP_TRAVERSAL_PATH_RE.test(rawRel)) continue;
+
+    if (folderName === "unpacked-extension" && rawRel.includes("/")) {
+      folderName = rawRel.split("/")[0] || folderName;
+    }
+
+    const descriptor = await buildFolderDescriptor(rawRel, file, counters);
+    descriptors.push(descriptor);
+  }
+
+  return { descriptors, folderName };
+}
 
 export default function App() {
   const report = useWorkbenchStore((s) => s.report);
@@ -13,19 +171,36 @@ export default function App() {
   const progress = useWorkbenchStore((s) => s.progress);
   const error = useWorkbenchStore((s) => s.error);
   const analyzeFile = useWorkbenchStore((s) => s.analyzeFile);
+  const analyzeFolderFiles = useWorkbenchStore((s) => s.analyzeFolderFiles);
+  const setError = useWorkbenchStore((s) => s.setError);
   const clearError = useWorkbenchStore((s) => s.clearError);
 
-  const fileInputRef = useRef(null);
+  const archiveInputRef = useRef(null);
+  const folderInputRef = useRef(null);
   const dragDepthRef = useRef(0);
   const [isDragging, setIsDragging] = useState(false);
 
-  const openFilePicker = useCallback(() => {
-    if (fileInputRef.current) {
-      fileInputRef.current.click();
+  // Attach non-standard directory attributes imperatively for React 19 cleanliness
+  useEffect(() => {
+    const input = folderInputRef.current;
+    if (!input) return;
+    input.setAttribute("webkitdirectory", "");
+    input.setAttribute("directory", "");
+  }, []);
+
+  const openArchivePicker = useCallback(() => {
+    if (archiveInputRef.current) {
+      archiveInputRef.current.click();
     }
   }, []);
 
-  const handleFileSelected = useCallback(
+  const openFolderPicker = useCallback(() => {
+    if (folderInputRef.current) {
+      folderInputRef.current.click();
+    }
+  }, []);
+
+  const handleArchiveSelected = useCallback(
     (event) => {
       const file = event.target.files?.[0];
       if (file) {
@@ -36,6 +211,27 @@ export default function App() {
     [analyzeFile]
   );
 
+  const handleFolderSelected = useCallback(
+    async (event) => {
+      const files = event.target.files;
+      if (!files || files.length === 0) return;
+
+      try {
+        const { descriptors, folderName } = await collectFromFileList(files);
+        if (descriptors.length === 0) {
+          setError("No readable files were found in the selected folder.");
+        } else {
+          await analyzeFolderFiles(descriptors, folderName);
+        }
+      } catch (err) {
+        setError(err instanceof Error ? err.message : String(err));
+      } finally {
+        event.target.value = "";
+      }
+    },
+    [analyzeFolderFiles, setError]
+  );
+
   // Clean up Web Worker on unmount
   useEffect(() => {
     return () => {
@@ -43,7 +239,7 @@ export default function App() {
     };
   }, []);
 
-  // Global drag-and-drop listeners
+  // Global drag-and-drop supporting .crx/.zip archives AND unpacked folders
   useEffect(() => {
     const onDragEnter = (e) => {
       e.preventDefault();
@@ -63,14 +259,49 @@ export default function App() {
       }
     };
 
-    const onDrop = (e) => {
+    const onDrop = async (e) => {
       e.preventDefault();
       dragDepthRef.current = 0;
       setIsDragging(false);
-      const file = e.dataTransfer?.files?.[0];
-      if (file) {
-        analyzeFile(file);
+
+      const items = Array.from(e.dataTransfer?.items ?? []);
+      const fsEntries = items
+        .map((item) =>
+          typeof item.webkitGetAsEntry === "function" ? item.webkitGetAsEntry() : null
+        )
+        .filter(Boolean);
+
+      const hasDirectory = fsEntries.some((entry) => entry.isDirectory);
+      const isMultiFileDrop = fsEntries.length > 1;
+
+      if (hasDirectory || isMultiFileDrop) {
+        try {
+          const folderName =
+            fsEntries.length === 1 && fsEntries[0].isDirectory
+              ? fsEntries[0].name
+              : "dropped-folder";
+          const descriptors = await collectFromFileSystemEntries(fsEntries);
+          if (descriptors.length === 0) {
+            setError("Dropped folder contains no readable files.");
+            return;
+          }
+          await analyzeFolderFiles(descriptors, folderName);
+        } catch (err) {
+          setError(err instanceof Error ? err.message : String(err));
+        }
+        return;
       }
+
+      const file = e.dataTransfer?.files?.[0];
+      if (!file) return;
+
+      if (ARCHIVE_EXT_RE.test(file.name)) {
+        analyzeFile(file);
+        return;
+      }
+
+      // Single non-archive file dropped: try archive unpack if user renamed it, else report clearly
+      analyzeFile(file);
     };
 
     window.addEventListener("dragenter", onDragEnter);
@@ -84,18 +315,26 @@ export default function App() {
       window.removeEventListener("dragleave", onDragLeave);
       window.removeEventListener("drop", onDrop);
     };
-  }, [analyzeFile]);
+  }, [analyzeFile, analyzeFolderFiles, setError]);
 
   const progressPercent = Math.min(100, Math.max(0, progress?.percent ?? 0));
 
   return (
     <div className="flex h-screen w-screen flex-col overflow-hidden bg-slate-950 text-slate-200">
       <input
-        ref={fileInputRef}
+        ref={archiveInputRef}
         type="file"
         accept=".crx,.zip"
         className="hidden"
-        onChange={handleFileSelected}
+        onChange={handleArchiveSelected}
+      />
+
+      <input
+        ref={folderInputRef}
+        type="file"
+        multiple
+        className="hidden"
+        onChange={handleFolderSelected}
       />
 
       {isDragging && (
@@ -103,16 +342,19 @@ export default function App() {
           <div className="flex flex-col items-center gap-3 text-center">
             <Upload className="h-10 w-10 text-sky-400" />
             <p className="text-lg font-semibold text-sky-200">
-              Drop .CRX or .ZIP package to analyze locally
+              Drop a .CRX, .ZIP, or Unpacked Extension Folder
             </p>
             <p className="text-xs text-slate-400">
-              Zero uploads — unpacking, AST scanning, and XML bundling stay inside browser RAM
+              Zero uploads — unpacking, AST scanning, Trojan checks, and XML bundling stay in browser RAM
             </p>
           </div>
         </div>
       )}
 
-      <TopBar onOpenFilePicker={openFilePicker} />
+      <TopBar
+        onOpenArchivePicker={openArchivePicker}
+        onOpenFolderPicker={openFolderPicker}
+      />
 
       {isAnalyzing && (
         <div className="shrink-0 border-b border-slate-800 bg-slate-900 px-4 py-1.5">
@@ -153,11 +395,11 @@ export default function App() {
           <div
             role="button"
             tabIndex={0}
-            onClick={openFilePicker}
+            onClick={openArchivePicker}
             onKeyDown={(e) => {
               if (e.key === "Enter" || e.key === " ") {
                 e.preventDefault();
-                openFilePicker();
+                openArchivePicker();
               }
             }}
             className="flex w-full max-w-xl cursor-pointer flex-col items-center gap-4 rounded-xl border-2 border-dashed border-slate-700 bg-slate-900/60 px-8 py-12 text-center transition hover:border-sky-500 hover:bg-slate-900"
@@ -167,29 +409,44 @@ export default function App() {
             </div>
             <div>
               <h1 className="text-base font-semibold text-slate-100">
-                Drop a Chrome Extension (.crx or .zip) to begin audit
+                Drop a Chrome Extension (.crx, .zip, or unpacked folder)
               </h1>
               <p className="mt-1.5 text-xs leading-relaxed text-slate-400">
-                100% client-side CRX3/CRX2 unpacking, execution context tagging, Acorn AST sink
-                &amp; cross-context bridge tracing, binary/WASM inventory, and Gemini XML bundling.
+                100% client-side CRX3/CRX2 unpacking, priority-grouped explorer, vendor/locale
+                Trojan API scanning, Acorn AST cross-context tracing, and Gemini XML bundling.
               </p>
             </div>
-            <button
-              type="button"
-              disabled={isAnalyzing}
-              onClick={(e) => {
-                e.stopPropagation();
-                openFilePicker();
-              }}
-              className="mt-1 inline-flex items-center gap-2 rounded-md bg-sky-600 px-4 py-2 text-xs font-semibold text-white hover:bg-sky-500 disabled:cursor-not-allowed disabled:opacity-50"
-            >
-              <Upload className="h-3.5 w-3.5" />
-              <span>{isAnalyzing ? "Analyzing..." : "Select .CRX / .ZIP Package"}</span>
-            </button>
+            <div className="mt-1 flex flex-wrap items-center justify-center gap-2.5">
+              <button
+                type="button"
+                disabled={isAnalyzing}
+                onClick={(e) => {
+                  e.stopPropagation();
+                  openArchivePicker();
+                }}
+                className="inline-flex items-center gap-2 rounded-md bg-sky-600 px-4 py-2 text-xs font-semibold text-white hover:bg-sky-500 disabled:cursor-not-allowed disabled:opacity-50"
+              >
+                <Upload className="h-3.5 w-3.5" />
+                <span>{isAnalyzing ? "Analyzing..." : "Open .CRX / .ZIP"}</span>
+              </button>
+
+              <button
+                type="button"
+                disabled={isAnalyzing}
+                onClick={(e) => {
+                  e.stopPropagation();
+                  openFolderPicker();
+                }}
+                className="inline-flex items-center gap-2 rounded-md border border-slate-700 bg-slate-800 px-4 py-2 text-xs font-semibold text-slate-200 hover:bg-slate-700 disabled:cursor-not-allowed disabled:opacity-50"
+              >
+                <FolderOpen className="h-3.5 w-3.5 text-sky-400" />
+                <span>Open Unpacked Folder</span>
+              </button>
+            </div>
           </div>
         </main>
       ) : (
-        <main className="grid min-h-0 flex-1 grid-cols-[290px_minmax(360px,1fr)_380px] overflow-hidden">
+        <main className="grid min-h-0 flex-1 grid-cols-[310px_minmax(360px,1fr)_380px] overflow-hidden">
           <PackageExplorer />
           <CodeViewer />
           <TriagePanel />

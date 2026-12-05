@@ -1,3 +1,5 @@
+import { stripBom } from "./crxUnpacker.js";
+
 const BROAD_HOST_PATTERNS = new Set([
   "<all_urls>",
   "*://*/*",
@@ -53,6 +55,147 @@ export function resolveRelativePath(baseHtmlPath, refPath) {
   return baseParts.join("/");
 }
 
+/**
+ * Strips JSONC comments (// and /* *\/) outside string literals and removes trailing commas.
+ */
+function sanitizeRelaxedJson(rawText) {
+  let out = "";
+  let i = 0;
+  const len = rawText.length;
+  let inString = false;
+
+  while (i < len) {
+    const ch = rawText[i];
+    const next = rawText[i + 1];
+
+    if (inString) {
+      out += ch;
+      if (ch === "\\" && i + 1 < len) {
+        out += next;
+        i += 2;
+        continue;
+      }
+      if (ch === '"') {
+        inString = false;
+      }
+      i += 1;
+      continue;
+    }
+
+    if (ch === '"') {
+      inString = true;
+      out += ch;
+      i += 1;
+      continue;
+    }
+
+    if (ch === "/" && next === "/") {
+      const nl = rawText.indexOf("\n", i + 2);
+      if (nl === -1) break;
+      out += "\n";
+      i = nl + 1;
+      continue;
+    }
+
+    if (ch === "/" && next === "*") {
+      const end = rawText.indexOf("*/", i + 2);
+      if (end === -1) break;
+      // Preserve line breaks inside block comments
+      const commentBody = rawText.slice(i, end + 2);
+      const newlineCount = (commentBody.match(/\n/g) || []).length;
+      out += "\n".repeat(newlineCount);
+      i = end + 2;
+      continue;
+    }
+
+    out += ch;
+    i += 1;
+  }
+
+  // Remove trailing commas before closing ] or }
+  return out.replace(/,\s*([}\]])/g, "$1");
+}
+
+/**
+ * Parses manifest.json with BOM, comment, and trailing-comma tolerance and pre-formats it
+ * cleanly (2-space indent) so manifest findings point to exact line numbers.
+ */
+export function parseAndFormatManifest(rawContent) {
+  const clean = stripBom(String(rawContent ?? ""));
+
+  try {
+    const parsed = JSON.parse(clean);
+    if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) {
+      return {
+        manifest: parsed,
+        formattedContent: JSON.stringify(parsed, null, 2),
+        parseStatus: "strict",
+        parseError: null,
+      };
+    }
+    return {
+      manifest: {},
+      formattedContent: clean,
+      parseStatus: "failed",
+      parseError: "manifest.json root value must be a JSON object.",
+    };
+  } catch (strictErr) {
+    try {
+      const sanitized = sanitizeRelaxedJson(clean);
+      const parsed = JSON.parse(sanitized);
+      if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) {
+        return {
+          manifest: parsed,
+          formattedContent: JSON.stringify(parsed, null, 2),
+          parseStatus: "relaxed",
+          parseError: strictErr instanceof Error ? strictErr.message : String(strictErr),
+        };
+      }
+    } catch {
+      // Fall through to graceful failure
+    }
+
+    return {
+      manifest: {},
+      formattedContent: clean,
+      parseStatus: "failed",
+      parseError: strictErr instanceof Error ? strictErr.message : String(strictErr),
+    };
+  }
+}
+
+/**
+ * Finds the 1-based line number of a top-level key (or key + literal value) inside
+ * pretty-printed manifest.json text.
+ */
+export function findManifestKeyLine(formattedManifestText, topLevelKey, valueHint = null) {
+  if (!formattedManifestText || !topLevelKey) return 1;
+  const lines = formattedManifestText.split("\n");
+  const keyNeedle = `  "${topLevelKey}":`;
+  let keyLine = -1;
+
+  for (let i = 0; i < lines.length; i++) {
+    if (lines[i].startsWith(keyNeedle)) {
+      keyLine = i + 1;
+      break;
+    }
+  }
+
+  if (keyLine === -1) return 1;
+  if (!valueHint) return keyLine;
+
+  const valueNeedle = `"${valueHint}"`;
+  for (let i = keyLine - 1; i < lines.length; i++) {
+    // Stop searching once the next top-level key starts
+    if (i > keyLine - 1 && /^  "[^"]+":/.test(lines[i])) break;
+    if (lines[i].includes(valueNeedle)) {
+      return i + 1;
+    }
+  }
+
+  return keyLine;
+}
+
 function addContext(contextMap, rawPath, ctx) {
   const clean = normalizePath(rawPath);
   if (!clean) return;
@@ -74,7 +217,6 @@ function loadLocaleMessages(manifest, entriesByPath) {
   }
 
   for (const candidate of candidates) {
-    // Support case-insensitive locale folder matching
     let entry = entriesByPath.get(candidate);
     if (!entry) {
       const lower = candidate.toLowerCase();
@@ -88,7 +230,7 @@ function loadLocaleMessages(manifest, entriesByPath) {
 
     if (!entry || entry.isBinary || !entry.content) continue;
     try {
-      const parsed = JSON.parse(entry.content);
+      const parsed = JSON.parse(stripBom(entry.content));
       const lookup = new Map();
       for (const [key, val] of Object.entries(parsed)) {
         if (val && typeof val.message === "string") {
@@ -155,13 +297,32 @@ function collectCspStrings(cspField) {
 
 /**
  * Audits manifest.json, resolves __MSG_*__ names from _locales, tags all file contexts,
- * propagates HTML script contexts, and emits manifest-level security findings.
+ * propagates HTML script contexts, collects declared entrypoints for cross-checking,
+ * and emits manifest findings pointing to exact line numbers in the formatted manifest.
  */
-export function auditManifest(manifest, rawEntries) {
+export function auditManifest(manifest, rawEntries, formattedManifestText = "") {
   const contextMap = new Map();
   const findings = [];
   const entriesByPath = new Map(rawEntries.map((e) => [e.path, e]));
   const allPaths = rawEntries.map((e) => e.path);
+
+  const declaredEntrypoints = [];
+  const seenEntrypointKeys = new Set();
+
+  const registerEntrypoint = (rawPath, role, manifestKey) => {
+    const clean = normalizePath(rawPath);
+    if (!clean || clean.includes("*")) return;
+    const dedupe = `${role}:${clean}`;
+    if (seenEntrypointKeys.has(dedupe)) return;
+    seenEntrypointKeys.add(dedupe);
+    declaredEntrypoints.push({
+      path: clean,
+      role,
+      manifestLine: findManifestKeyLine(formattedManifestText, manifestKey, rawPath),
+      exists: entriesByPath.has(clean),
+      status: entriesByPath.has(clean) ? "INCLUDED" : "MISSING",
+    });
+  };
 
   const { locale, messages } = loadLocaleMessages(manifest, entriesByPath);
   const rawName = typeof manifest.name === "string" ? manifest.name : "Unknown Extension";
@@ -172,12 +333,15 @@ export function auditManifest(manifest, rawEntries) {
   // 1. Background Service Worker (MV3) or Background Scripts / Page (MV2)
   if (manifest.background?.service_worker) {
     addContext(contextMap, manifest.background.service_worker, "SW");
+    registerEntrypoint(manifest.background.service_worker, "background.service_worker", "background");
   }
   if (manifest.background?.page) {
     addContext(contextMap, manifest.background.page, "SW");
+    registerEntrypoint(manifest.background.page, "background.page", "background");
   }
   for (const script of manifest.background?.scripts ?? []) {
     addContext(contextMap, script, "SW");
+    registerEntrypoint(script, "background.scripts", "background");
   }
 
   // 2. Content Scripts (ISOLATED vs MAIN)
@@ -189,6 +353,11 @@ export function auditManifest(manifest, rawEntries) {
     const ctx = isMain ? "CS_MAIN" : "CS_ISOLATED";
     for (const js of cs.js ?? []) {
       addContext(contextMap, js, ctx);
+      registerEntrypoint(js, isMain ? "content_scripts(MAIN)" : "content_scripts", "content_scripts");
+    }
+    for (const cssFile of cs.css ?? []) {
+      addContext(contextMap, cssFile, ctx);
+      registerEntrypoint(cssFile, "content_scripts.css", "content_scripts");
     }
     for (const m of cs.matches ?? []) {
       if (typeof m === "string") contentScriptMatches.add(m);
@@ -196,27 +365,31 @@ export function auditManifest(manifest, rawEntries) {
   }
 
   // 3. UI Surfaces
-  const uiPages = [
-    manifest.action?.default_popup,
-    manifest.browser_action?.default_popup,
-    manifest.page_action?.default_popup,
-    manifest.options_page,
-    manifest.options_ui?.page,
-    manifest.side_panel?.default_path,
-    manifest.devtools_page,
-    manifest.chrome_url_overrides?.newtab,
-    manifest.chrome_url_overrides?.bookmarks,
-    manifest.chrome_url_overrides?.history,
-  ].filter((p) => typeof p === "string" && p.length > 0);
+  const uiRefs = [
+    [manifest.action?.default_popup, "action.default_popup", "action"],
+    [manifest.browser_action?.default_popup, "browser_action.default_popup", "browser_action"],
+    [manifest.page_action?.default_popup, "page_action.default_popup", "page_action"],
+    [manifest.options_page, "options_page", "options_page"],
+    [manifest.options_ui?.page, "options_ui.page", "options_ui"],
+    [manifest.side_panel?.default_path, "side_panel.default_path", "side_panel"],
+    [manifest.devtools_page, "devtools_page", "devtools_page"],
+    [manifest.chrome_url_overrides?.newtab, "chrome_url_overrides.newtab", "chrome_url_overrides"],
+    [manifest.chrome_url_overrides?.bookmarks, "chrome_url_overrides.bookmarks", "chrome_url_overrides"],
+    [manifest.chrome_url_overrides?.history, "chrome_url_overrides.history", "chrome_url_overrides"],
+  ];
 
-  for (const page of uiPages) {
-    addContext(contextMap, page, "UI");
+  for (const [page, role, key] of uiRefs) {
+    if (typeof page === "string" && page.length > 0) {
+      addContext(contextMap, page, "UI");
+      registerEntrypoint(page, role, key);
+    }
   }
 
   // 4. Sandbox Pages
   const sandboxPages = Array.isArray(manifest.sandbox?.pages) ? manifest.sandbox.pages : [];
   for (const page of sandboxPages) {
     addContext(contextMap, page, "SANDBOX");
+    registerEntrypoint(page, "sandbox.pages", "sandbox");
   }
 
   // 5. Web Accessible Resources (MV3 object list or MV2 string list)
@@ -237,6 +410,10 @@ export function auditManifest(manifest, rawEntries) {
     const broadMatch = entryMatches.some(isBroadHostMatch);
 
     for (const pattern of resources) {
+      if (typeof pattern !== "string") continue;
+      if (!pattern.includes("*")) {
+        registerEntrypoint(pattern, "web_accessible_resources", "web_accessible_resources");
+      }
       const re = globToRegex(pattern);
       for (const path of allPaths) {
         if (re.test(path)) {
@@ -258,15 +435,18 @@ export function auditManifest(manifest, rawEntries) {
     }
   }
 
-  // 7. Collect Permissions & DNR Ruleset paths
+  // 7. Collect Permissions, Optional Host Permissions, Settings Overrides & DNR Rulesets
   const rawPermissions = Array.isArray(manifest.permissions) ? manifest.permissions : [];
   const rawHostPermissions = Array.isArray(manifest.host_permissions) ? manifest.host_permissions : [];
   const optionalPermissions = Array.isArray(manifest.optional_permissions)
-    ? manifest.optional_permissions
+    ? manifest.optional_permissions.filter((p) => typeof p === "string")
+    : [];
+  const optionalHostPermissions = Array.isArray(manifest.optional_host_permissions)
+    ? manifest.optional_host_permissions.filter((p) => typeof p === "string")
     : [];
 
   const apiPermissions = [];
-  const hostPermissions = [...rawHostPermissions];
+  const hostPermissions = [...rawHostPermissions.filter((p) => typeof p === "string")];
 
   for (const p of rawPermissions) {
     if (typeof p !== "string") continue;
@@ -277,17 +457,27 @@ export function auditManifest(manifest, rawEntries) {
     }
   }
 
-  const dnrRulePaths = (manifest.declarative_net_request?.rule_resources ?? [])
-    .map((r) => normalizePath(r?.path))
-    .filter(Boolean);
+  const dnrRulePaths = [];
+  for (const resource of manifest.declarative_net_request?.rule_resources ?? []) {
+    if (typeof resource?.path === "string" && resource.path.trim()) {
+      const normalized = normalizePath(resource.path);
+      dnrRulePaths.push(normalized);
+      registerEntrypoint(resource.path, "declarative_net_request", "declarative_net_request");
+    }
+  }
 
-  // 8. Core Manifest Findings
-  const pushFinding = (severity, ruleId, message) => {
+  const settingsOverrides =
+    manifest.chrome_settings_overrides && typeof manifest.chrome_settings_overrides === "object"
+      ? manifest.chrome_settings_overrides
+      : null;
+
+  // 8. Core Manifest Findings (with exact line numbers inside formatted manifest.json)
+  const pushFinding = (severity, ruleId, message, manifestKey, valueHint = null) => {
     findings.push({
       severity,
       ruleId,
       file: "manifest.json",
-      line: 1,
+      line: findManifestKeyLine(formattedManifestText, manifestKey, valueHint),
       context: "SW",
       message,
     });
@@ -298,8 +488,25 @@ export function auditManifest(manifest, rawEntries) {
     pushFinding(
       "CRITICAL",
       "MANIFEST_DEBUGGER_OR_PROXY",
-      `High-impact permission requested (${flagged.join(", ")}) enabling full traffic interception or tab debugging.`
+      `High-impact permission requested (${flagged.join(", ")}) enabling full traffic interception or tab debugging.`,
+      "permissions",
+      flagged[0]
     );
+  }
+
+  if (settingsOverrides) {
+    const overriddenKeys = ["homepage", "search_provider", "startup_pages"].filter(
+      (k) => settingsOverrides[k] !== undefined
+    );
+    if (overriddenKeys.length > 0) {
+      pushFinding(
+        "HIGH",
+        "MANIFEST_SETTINGS_OVERRIDE",
+        `chrome_settings_overrides modifies browser settings (${overriddenKeys.join(", ")}) — review strictly against Chrome Web Store hijack policy.`,
+        "chrome_settings_overrides",
+        overriddenKeys[0]
+      );
+    }
   }
 
   const extMatches = manifest.externally_connectable?.matches ?? [];
@@ -307,17 +514,34 @@ export function auditManifest(manifest, rawEntries) {
     pushFinding(
       "HIGH",
       "MANIFEST_BROAD_EXTERNALLY_CONNECTABLE",
-      "externally_connectable allows broad web origins to send messages directly to the extension."
+      "externally_connectable allows broad web origins to send messages directly to the extension.",
+      "externally_connectable"
     );
   }
 
   const hasBroadHosts = hostPermissions.some(isBroadHostMatch);
   const sensitiveMatched = apiPermissions.filter((p) => SENSITIVE_PERMISSIONS.has(p));
   if (hasBroadHosts && sensitiveMatched.length > 0) {
+    const hostKey = rawHostPermissions.length > 0 ? "host_permissions" : "permissions";
     pushFinding(
       "HIGH",
       "MANIFEST_HIGH_PRIV_HOST_COMBO",
-      `Broad host access combined with sensitive permissions (${sensitiveMatched.join(", ")}).`
+      `Broad host access combined with sensitive permissions (${sensitiveMatched.join(", ")}).`,
+      hostKey
+    );
+  }
+
+  if (optionalHostPermissions.some(isBroadHostMatch)) {
+    const combinedSensitive = [...apiPermissions, ...optionalPermissions].filter((p) =>
+      SENSITIVE_PERMISSIONS.has(p)
+    );
+    pushFinding(
+      combinedSensitive.length > 0 ? "HIGH" : "MEDIUM",
+      "MANIFEST_BROAD_OPTIONAL_HOSTS",
+      combinedSensitive.length > 0
+        ? `optional_host_permissions can request broad host access alongside sensitive permissions (${[...new Set(combinedSensitive)].join(", ")}).`
+        : "optional_host_permissions declares broad host patterns (<all_urls> / *://*/*).",
+      "optional_host_permissions"
     );
   }
 
@@ -327,7 +551,8 @@ export function auditManifest(manifest, rawEntries) {
       pushFinding(
         "HIGH",
         "MANIFEST_UNSAFE_CSP",
-        `Relaxed Content Security Policy detected: "${csp.slice(0, 140)}".`
+        `Relaxed Content Security Policy detected: "${csp.slice(0, 140)}".`,
+        "content_security_policy"
       );
       break;
     }
@@ -337,7 +562,9 @@ export function auditManifest(manifest, rawEntries) {
     pushFinding(
       "MEDIUM",
       "MANIFEST_MAIN_WORLD_CS",
-      'content_scripts injects code into "world": "MAIN" (shared with untrusted page JS).'
+      'content_scripts injects code into "world": "MAIN" (shared with untrusted page JS).',
+      "content_scripts",
+      "MAIN"
     );
   }
 
@@ -345,7 +572,8 @@ export function auditManifest(manifest, rawEntries) {
     pushFinding(
       "MEDIUM",
       "MANIFEST_SANDBOX_PAGES",
-      `Extension declares sandboxed pages (${sandboxPages.join(", ")}) where eval/dynamic execution is permitted.`
+      `Extension declares sandboxed pages (${sandboxPages.join(", ")}) where eval/dynamic execution is permitted.`,
+      "sandbox"
     );
   }
 
@@ -353,7 +581,8 @@ export function auditManifest(manifest, rawEntries) {
     pushFinding(
       "MEDIUM",
       "MANIFEST_BROAD_WAR",
-      "web_accessible_resources exposes executable JS/HTML files to broad web origins."
+      "web_accessible_resources exposes executable JS/HTML files to broad web origins.",
+      "web_accessible_resources"
     );
   }
 
@@ -361,8 +590,23 @@ export function auditManifest(manifest, rawEntries) {
     pushFinding(
       "LOW",
       "MANIFEST_MV2_LEGACY",
-      "Extension uses legacy Manifest V2."
+      "Extension uses legacy Manifest V2.",
+      "manifest_version"
     );
+  }
+
+  // Flag declared manifest entrypoints that do not exist in the package
+  for (const ep of declaredEntrypoints) {
+    if (!ep.exists) {
+      findings.push({
+        severity: "LOW",
+        ruleId: "MANIFEST_MISSING_ENTRYPOINT",
+        file: "manifest.json",
+        line: ep.manifestLine,
+        context: "SW",
+        message: `Manifest entrypoint "${ep.path}" (${ep.role}) was not found in the unpacked package.`,
+      });
+    }
   }
 
   return {
@@ -378,9 +622,12 @@ export function auditManifest(manifest, rawEntries) {
       permissions: [...new Set(apiPermissions)],
       optionalPermissions: [...new Set(optionalPermissions)],
       hostPermissions: [...new Set(hostPermissions)],
+      optionalHostPermissions: [...new Set(optionalHostPermissions)],
       externallyConnectable: manifest.externally_connectable ?? null,
+      chromeSettingsOverrides: settingsOverrides,
       contentScriptMatches: [...contentScriptMatches],
-      dnrRulePaths,
+      dnrRulePaths: [...new Set(dnrRulePaths)],
+      manifestEntrypoints: declaredEntrypoints,
     },
   };
 }

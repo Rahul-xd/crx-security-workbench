@@ -1,6 +1,44 @@
 import { create } from "zustand";
-import { analyzePackage } from "../worker/workerClient.js";
-import { estimateSelectedTokens, exportGeminiXml } from "../engine/xmlExporter.js";
+import {
+  analyzePackage,
+  analyzeFolder,
+  closePackage,
+} from "../worker/workerClient.js";
+import {
+  estimateSelectedTokens,
+  exportGeminiXml,
+} from "../engine/xmlExporter.js";
+import {
+  DEFAULT_IGNORE_GLOBS,
+  parseIgnoreGlobs,
+  matchesIgnoreGlobs,
+  assignPriorityGroup,
+} from "../engine/vendorAndEntropy.js";
+import {
+  storageGet,
+  storageSet,
+  storageGetJson,
+  storageSetJson,
+} from "../utils/safeStorage.js";
+
+const IGNORE_GLOBS_STORAGE_KEY = "ignore_globs";
+const SELECTION_RULES_STORAGE_KEY = "selection_rules";
+
+const JS_EXT_RE = /\.(js|mjs|cjs|ts|jsx|tsx)$/i;
+const HTML_EXT_RE = /\.html?$/i;
+const JSON_EXT_RE = /\.json$/i;
+const CSS_EXT_RE = /\.css$/i;
+
+export const DEFAULT_SELECTION_RULES = {
+  maxKb: 0, // 0 = unlimited
+  includeJs: true,
+  includeHtml: true,
+  includeJson: true,
+  includeCss: true,
+  includeVendor: false,
+  includeLocale: false,
+  riskyOnly: false,
+};
 
 const EMPTY_TOKEN_STATS = {
   selectedCount: 0,
@@ -11,13 +49,125 @@ const EMPTY_TOKEN_STATS = {
 let activeRunCounter = 0;
 let jumpNonceCounter = 0;
 
+function loadInitialIgnoreGlobs() {
+  const saved = storageGet(IGNORE_GLOBS_STORAGE_KEY, null);
+  return typeof saved === "string" ? saved : DEFAULT_IGNORE_GLOBS;
+}
+
+function loadInitialSelectionRules() {
+  const saved = storageGetJson(SELECTION_RULES_STORAGE_KEY, null);
+  if (!saved || typeof saved !== "object") {
+    return { ...DEFAULT_SELECTION_RULES };
+  }
+  const maxKb = Number(saved.maxKb);
+  return {
+    maxKb: Number.isFinite(maxKb) && maxKb >= 0 ? Math.trunc(maxKb) : 0,
+    includeJs: typeof saved.includeJs === "boolean" ? saved.includeJs : true,
+    includeHtml: typeof saved.includeHtml === "boolean" ? saved.includeHtml : true,
+    includeJson: typeof saved.includeJson === "boolean" ? saved.includeJson : true,
+    includeCss: typeof saved.includeCss === "boolean" ? saved.includeCss : true,
+    includeVendor: typeof saved.includeVendor === "boolean" ? saved.includeVendor : false,
+    includeLocale: typeof saved.includeLocale === "boolean" ? saved.includeLocale : false,
+    riskyOnly: typeof saved.riskyOnly === "boolean" ? saved.riskyOnly : false,
+  };
+}
+
 function pickInitialActivePath(files) {
   if (!Array.isArray(files) || files.length === 0) return null;
   const manifest = files.find((f) => !f.isBinary && f.path === "manifest.json");
   if (manifest) return manifest.path;
+  const firstCore = files.find((f) => !f.isBinary && f.priorityGroup === "core_scripts");
+  if (firstCore) return firstCore.path;
   const firstText = files.find((f) => !f.isBinary);
   if (firstText) return firstText.path;
   return files[0].path;
+}
+
+function buildRiskyPathSet(report) {
+  const risky = new Set();
+  if (!report) return risky;
+  for (const flow of report.flows ?? []) {
+    if (flow.sender?.file) risky.add(flow.sender.file);
+    if (flow.receiver?.file) risky.add(flow.receiver.file);
+  }
+  for (const finding of report.findings ?? []) {
+    if (finding.file) risky.add(finding.file);
+  }
+  for (const file of report.files ?? []) {
+    if (
+      !file.isBinary &&
+      ((file.sinks?.length ?? 0) > 0 ||
+        file.hasTrojanApi ||
+        file.isObfuscated ||
+        file.highEntropy)
+    ) {
+      risky.add(file.path);
+    }
+  }
+  return risky;
+}
+
+/**
+ * Computes Core Custom / Selection Rules file inclusion set.
+ * Always excludes binaries, respects ignore globs and type/scope/KB filters,
+ * and keeps manifest.json included when present.
+ */
+function computeSelectionForRules(report, rules, ignoreGlobsText) {
+  const next = new Set();
+  if (!report || !Array.isArray(report.files)) return next;
+
+  const compiledGlobs = parseIgnoreGlobs(ignoreGlobsText);
+  const dnrRuleSet = new Set(report.metadata?.dnrRulePaths ?? []);
+  const riskySet = rules.riskyOnly ? buildRiskyPathSet(report) : null;
+  const maxBytes = rules.maxKb > 0 ? rules.maxKb * 1024 : 0;
+
+  for (const file of report.files) {
+    if (file.isBinary) continue;
+
+    // manifest.json is always included under rules/Core Custom
+    if (file.path === "manifest.json") {
+      next.add(file.path);
+      continue;
+    }
+
+    // Check custom ignore globs dynamically so edits take effect immediately
+    const globIgnored = matchesIgnoreGlobs(file.path, compiledGlobs);
+    if (globIgnored) continue;
+
+    if (file.isMeta) continue;
+    if (file.isVendor && !rules.includeVendor) continue;
+    if (file.isLocale && !rules.includeLocale) continue;
+
+    // DNR static ruleset JSONs belong to core security surface unless JSON is explicitly unchecked
+    const isDnr = dnrRuleSet.has(file.path);
+
+    if (JS_EXT_RE.test(file.path)) {
+      if (!rules.includeJs) continue;
+    } else if (HTML_EXT_RE.test(file.path)) {
+      if (!rules.includeHtml) continue;
+    } else if (JSON_EXT_RE.test(file.path)) {
+      if (!rules.includeJson) continue;
+    } else if (CSS_EXT_RE.test(file.path)) {
+      if (!rules.includeCss) continue;
+    } else if (!isDnr) {
+      // Other text formats (txt/md/svg/xml): keep only when pages/styles core is enabled
+      if (file.priorityGroup !== "pages_styles" && file.priorityGroup !== "manifest_dnr") {
+        continue;
+      }
+    }
+
+    if (maxBytes > 0 && file.bytes > maxBytes) continue;
+
+    if (riskySet && !isDnr && !riskySet.has(file.path)) continue;
+
+    next.add(file.path);
+  }
+
+  return next;
+}
+
+function computeCoreCustomSelection(report, ignoreGlobsText) {
+  return computeSelectionForRules(report, DEFAULT_SELECTION_RULES, ignoreGlobsText);
 }
 
 export const useWorkbenchStore = create((set, get) => ({
@@ -32,12 +182,18 @@ export const useWorkbenchStore = create((set, get) => ({
   jumpTarget: null,
   rightTab: "flows",
   fileFilter: "",
+  contextFilter: "ALL",
+  includedOnly: false,
+  ignoreGlobs: loadInitialIgnoreGlobs(),
+  selectionRules: loadInitialSelectionRules(),
 
   analyzeFile: async (file) => {
     if (!file) return;
     if (get().isAnalyzing) return;
 
     const runId = ++activeRunCounter;
+    const ignoreGlobs = get().ignoreGlobs;
+
     set({
       isAnalyzing: true,
       error: null,
@@ -54,6 +210,7 @@ export const useWorkbenchStore = create((set, get) => ({
 
       const { report, runtime } = await analyzePackage(buffer, {
         fileName: file.name,
+        ignoreGlobs,
         onProgress: (progress) => {
           if (runId !== activeRunCounter) return;
           set({ progress });
@@ -62,13 +219,7 @@ export const useWorkbenchStore = create((set, get) => ({
 
       if (runId !== activeRunCounter) return;
 
-      const selectedPaths = new Set();
-      for (const entry of report.files) {
-        if (!entry.isBinary) {
-          selectedPaths.add(entry.path);
-        }
-      }
-
+      const selectedPaths = computeCoreCustomSelection(report, ignoreGlobs);
       const tokenStats = estimateSelectedTokens(report, selectedPaths);
       const activePath = pickInitialActivePath(report.files);
       const defaultTab =
@@ -90,6 +241,9 @@ export const useWorkbenchStore = create((set, get) => ({
         jumpTarget: null,
         rightTab: defaultTab,
         fileFilter: "",
+        contextFilter: "ALL",
+        includedOnly: false,
+        selectionRules: { ...DEFAULT_SELECTION_RULES },
       });
     } catch (err) {
       if (runId !== activeRunCounter) return;
@@ -101,6 +255,94 @@ export const useWorkbenchStore = create((set, get) => ({
     }
   },
 
+  analyzeFolderFiles: async (entries, folderName = "unpacked-extension") => {
+    if (!Array.isArray(entries) || entries.length === 0) return;
+    if (get().isAnalyzing) return;
+
+    const runId = ++activeRunCounter;
+    const ignoreGlobs = get().ignoreGlobs;
+
+    set({
+      isAnalyzing: true,
+      error: null,
+      progress: {
+        stage: "read",
+        percent: 8,
+        detail: `Preparing ${entries.length} files from ${folderName}...`,
+      },
+    });
+
+    try {
+      const { report, runtime } = await analyzeFolder(entries, {
+        folderName,
+        ignoreGlobs,
+        onProgress: (progress) => {
+          if (runId !== activeRunCounter) return;
+          set({ progress });
+        },
+      });
+
+      if (runId !== activeRunCounter) return;
+
+      const selectedPaths = computeCoreCustomSelection(report, ignoreGlobs);
+      const tokenStats = estimateSelectedTokens(report, selectedPaths);
+      const activePath = pickInitialActivePath(report.files);
+      const defaultTab =
+        report.flows.length > 0
+          ? "flows"
+          : report.findings.length > 0
+            ? "findings"
+            : "urls";
+
+      set({
+        report,
+        runtime,
+        isAnalyzing: false,
+        progress: null,
+        error: null,
+        selectedPaths,
+        tokenStats,
+        activePath,
+        jumpTarget: null,
+        rightTab: defaultTab,
+        fileFilter: "",
+        contextFilter: "ALL",
+        includedOnly: false,
+        selectionRules: { ...DEFAULT_SELECTION_RULES },
+      });
+    } catch (err) {
+      if (runId !== activeRunCounter) return;
+      set({
+        isAnalyzing: false,
+        progress: null,
+        error: err instanceof Error ? err.message : String(err),
+      });
+    }
+  },
+
+  closeCurrentPackage: async () => {
+    activeRunCounter += 1;
+    set({
+      report: null,
+      runtime: null,
+      isAnalyzing: false,
+      progress: null,
+      error: null,
+      selectedPaths: new Set(),
+      tokenStats: EMPTY_TOKEN_STATS,
+      activePath: null,
+      jumpTarget: null,
+      rightTab: "flows",
+      fileFilter: "",
+      contextFilter: "ALL",
+      includedOnly: false,
+    });
+    await closePackage();
+  },
+
+  setError: (message) =>
+    set({ error: message ? String(message) : null, isAnalyzing: false, progress: null }),
+
   clearError: () => set({ error: null }),
 
   setActivePath: (path) => {
@@ -108,6 +350,7 @@ export const useWorkbenchStore = create((set, get) => ({
     if (!report) return;
     const exists = report.files.some((f) => f.path === path);
     if (!exists) return;
+    // Clear jumpTarget so manually clicking a file never re-scrolls to a previous jump line
     set({ activePath: path, jumpTarget: null });
   },
 
@@ -117,7 +360,10 @@ export const useWorkbenchStore = create((set, get) => ({
     const targetFile = report.files.find((f) => f.path === path);
     if (!targetFile) return;
 
-    const safeLine = Math.max(1, Number.isFinite(Number(line)) ? Math.trunc(Number(line)) : 1);
+    const safeLine = Math.max(
+      1,
+      Number.isFinite(Number(line)) ? Math.trunc(Number(line)) : 1
+    );
     const nonce = ++jumpNonceCounter;
 
     set({
@@ -138,6 +384,70 @@ export const useWorkbenchStore = create((set, get) => ({
 
   setFileFilter: (value) => set({ fileFilter: String(value ?? "") }),
 
+  setContextFilter: (ctx) => set({ contextFilter: String(ctx || "ALL") }),
+
+  setIncludedOnly: (value) => set({ includedOnly: Boolean(value) }),
+
+  setIgnoreGlobs: (value) => {
+    const nextGlobs = String(value ?? "");
+    storageSet(IGNORE_GLOBS_STORAGE_KEY, nextGlobs);
+
+    const { report, selectionRules } = get();
+    if (!report) {
+      set({ ignoreGlobs: nextGlobs });
+      return;
+    }
+
+    const compiled = parseIgnoreGlobs(nextGlobs);
+    const dnrRuleSet = new Set(report.metadata?.dnrRulePaths ?? []);
+    const updatedFiles = report.files.map((f) => {
+      const nextIgnored = f.path !== "manifest.json" && matchesIgnoreGlobs(f.path, compiled);
+      if (nextIgnored === f.isIgnoredByGlob) return f;
+      const nextFile = {
+        ...f,
+        isIgnoredByGlob: nextIgnored,
+        noiseReason: nextIgnored
+          ? f.noiseReason || "custom-glob"
+          : f.noiseReason === "custom-glob"
+            ? null
+            : f.noiseReason,
+      };
+      nextFile.priorityGroup = assignPriorityGroup(nextFile, dnrRuleSet);
+      return nextFile;
+    });
+
+    const updatedReport = { ...report, files: updatedFiles };
+    const nextSelected = computeSelectionForRules(updatedReport, selectionRules, nextGlobs);
+
+    set({
+      ignoreGlobs: nextGlobs,
+      report: updatedReport,
+      selectedPaths: nextSelected,
+      tokenStats: estimateSelectedTokens(updatedReport, nextSelected),
+    });
+  },
+
+  updateSelectionRules: (patch) => {
+    const { report, selectionRules, ignoreGlobs } = get();
+    const nextRules = { ...selectionRules, ...patch };
+    const parsedMax = Number(nextRules.maxKb);
+    nextRules.maxKb = Number.isFinite(parsedMax) && parsedMax >= 0 ? Math.trunc(parsedMax) : 0;
+
+    storageSetJson(SELECTION_RULES_STORAGE_KEY, nextRules);
+
+    if (!report) {
+      set({ selectionRules: nextRules });
+      return;
+    }
+
+    const nextSelected = computeSelectionForRules(report, nextRules, ignoreGlobs);
+    set({
+      selectionRules: nextRules,
+      selectedPaths: nextSelected,
+      tokenStats: estimateSelectedTokens(report, nextSelected),
+    });
+  },
+
   toggleFileSelection: (path) => {
     const { report, selectedPaths } = get();
     if (!report) return;
@@ -157,16 +467,43 @@ export const useWorkbenchStore = create((set, get) => ({
     });
   },
 
-  selectAllText: () => {
-    const { report } = get();
-    if (!report) return;
-    const next = new Set();
-    for (const file of report.files) {
-      if (!file.isBinary) {
-        next.add(file.path);
+  setVisibleSelection: (paths, checked) => {
+    const { report, selectedPaths } = get();
+    if (!report || !Array.isArray(paths) || paths.length === 0) return;
+
+    const nonBinarySet = new Set(
+      report.files.filter((f) => !f.isBinary).map((f) => f.path)
+    );
+    const next = new Set(selectedPaths);
+
+    for (const p of paths) {
+      if (!nonBinarySet.has(p)) continue;
+      if (checked) {
+        next.add(p);
+      } else {
+        next.delete(p);
       }
     }
+
     set({
+      selectedPaths: next,
+      tokenStats: estimateSelectedTokens(report, next),
+    });
+  },
+
+  selectCoreCustom: () => {
+    const { report, ignoreGlobs } = get();
+    const nextRules = { ...DEFAULT_SELECTION_RULES };
+    storageSetJson(SELECTION_RULES_STORAGE_KEY, nextRules);
+
+    if (!report) {
+      set({ selectionRules: nextRules });
+      return;
+    }
+
+    const next = computeCoreCustomSelection(report, ignoreGlobs);
+    set({
+      selectionRules: nextRules,
       selectedPaths: next,
       tokenStats: estimateSelectedTokens(report, next),
     });
@@ -200,12 +537,49 @@ export const useWorkbenchStore = create((set, get) => ({
     });
   },
 
+  selectAllText: () => {
+    const { report } = get();
+    if (!report) return;
+    const next = new Set();
+    for (const file of report.files) {
+      if (!file.isBinary) {
+        next.add(file.path);
+      }
+    }
+    set({
+      selectedPaths: next,
+      tokenStats: estimateSelectedTokens(report, next),
+    });
+  },
+
   selectNone: () => {
     const { report } = get();
     const next = new Set();
     set({
       selectedPaths: next,
       tokenStats: report ? estimateSelectedTokens(report, next) : EMPTY_TOKEN_STATS,
+    });
+  },
+
+  includeTrojanVendors: () => {
+    const { report, selectedPaths } = get();
+    if (!report) return;
+
+    const next = new Set(selectedPaths);
+    let added = false;
+    for (const file of report.files) {
+      if (!file.isBinary && file.hasTrojanApi) {
+        if (!next.has(file.path)) {
+          next.add(file.path);
+          added = true;
+        }
+      }
+    }
+
+    if (!added) return;
+    set({
+      selectedPaths: next,
+      tokenStats: estimateSelectedTokens(report, next),
     });
   },
 

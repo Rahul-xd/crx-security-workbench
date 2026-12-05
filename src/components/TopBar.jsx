@@ -1,5 +1,15 @@
-import { useState } from "react";
-import { Shield, Upload, Copy, Check, Download, Cpu } from "lucide-react";
+import { useEffect, useRef, useState } from "react";
+import {
+  Shield,
+  Upload,
+  FolderOpen,
+  ChevronDown,
+  Copy,
+  Check,
+  Download,
+  Cpu,
+  XCircle,
+} from "lucide-react";
 import { useWorkbenchStore } from "../store/useWorkbenchStore.js";
 
 async function copyTextSafe(text) {
@@ -29,19 +39,55 @@ async function copyTextSafe(text) {
   return ok;
 }
 
-export default function TopBar({ onOpenFilePicker }) {
+function getTokenPillClasses(approxTokens, selectedCount) {
+  if (selectedCount === 0) {
+    return "rounded-md border border-slate-700 bg-slate-900 px-2.5 py-1 font-mono text-[11px] text-slate-400";
+  }
+  if (approxTokens <= 80000) {
+    return "rounded-md border border-emerald-800/80 bg-emerald-950/60 px-2.5 py-1 font-mono text-[11px] text-emerald-200";
+  }
+  if (approxTokens <= 180000) {
+    return "rounded-md border border-amber-700/80 bg-amber-950/60 px-2.5 py-1 font-mono text-[11px] text-amber-200";
+  }
+  return "rounded-md border border-red-800/80 bg-red-950/70 px-2.5 py-1 font-mono text-[11px] text-red-200";
+}
+
+export default function TopBar({ onOpenArchivePicker, onOpenFolderPicker }) {
   const report = useWorkbenchStore((s) => s.report);
   const runtime = useWorkbenchStore((s) => s.runtime);
   const isAnalyzing = useWorkbenchStore((s) => s.isAnalyzing);
   const tokenStats = useWorkbenchStore((s) => s.tokenStats);
+  const closeCurrentPackage = useWorkbenchStore((s) => s.closeCurrentPackage);
   const buildXmlBundle = useWorkbenchStore((s) => s.buildXmlBundle);
 
+  const [menuOpen, setMenuOpen] = useState(false);
   const [copiedSha, setCopiedSha] = useState(false);
   const [copiedXml, setCopiedXml] = useState(false);
+  const menuRef = useRef(null);
 
   const meta = report?.metadata ?? null;
   const stats = report?.stats ?? null;
   const shortSha = meta?.sha256 ? meta.sha256.slice(0, 12) : "";
+
+  useEffect(() => {
+    if (!menuOpen) return undefined;
+
+    const onPointerDown = (e) => {
+      if (menuRef.current && !menuRef.current.contains(e.target)) {
+        setMenuOpen(false);
+      }
+    };
+    const onKeyDown = (e) => {
+      if (e.key === "Escape") setMenuOpen(false);
+    };
+
+    window.addEventListener("mousedown", onPointerDown);
+    window.addEventListener("keydown", onKeyDown);
+    return () => {
+      window.removeEventListener("mousedown", onPointerDown);
+      window.removeEventListener("keydown", onKeyDown);
+    };
+  }, [menuOpen]);
 
   const handleCopySha = async () => {
     if (!meta?.sha256) return;
@@ -68,21 +114,23 @@ export default function TopBar({ onOpenFilePicker }) {
     const blob = new Blob([xml], { type: "text/plain;charset=utf-8" });
     const url = URL.createObjectURL(blob);
 
-    const safeName = String(meta?.name ?? "extension")
-      .replace(/[^A-Za-z0-9_-]+/g, "_")
-      .replace(/^_+|_+$/g, "")
-      .slice(0, 48) || "extension";
+    const safeName =
+      String(meta?.name ?? "extension")
+        .replace(/[^A-Za-z0-9_-]+/g, "_")
+        .replace(/^_+|_+$/g, "")
+        .slice(0, 48) || "extension";
     const safeVersion = String(meta?.version ?? "0.0.0").replace(/[^A-Za-z0-9._-]+/g, "_");
 
     const anchor = document.createElement("a");
     anchor.href = url;
     anchor.download = `${safeName}_v${safeVersion}_gemini_bundle.txt`;
     anchor.click();
+    // Delayed revocation prevents cancelled downloads over file:// in Chromium
     setTimeout(() => URL.revokeObjectURL(url), 1000);
   };
 
-  const tokenHigh = tokenStats.approxTokens > 200000;
   const canExport = Boolean(report) && !isAnalyzing && tokenStats.selectedCount > 0;
+  const isFolder = meta?.format === "FOLDER";
 
   return (
     <header className="flex shrink-0 flex-wrap items-center gap-2 border-b border-slate-800 bg-slate-900 px-3 py-2">
@@ -92,24 +140,71 @@ export default function TopBar({ onOpenFilePicker }) {
           CRX Workbench
         </span>
         <span className="rounded bg-slate-800 px-1.5 py-0.5 font-mono text-[10px] text-slate-400">
-          v0.1
+          v0.2
         </span>
       </div>
 
-      <button
-        type="button"
-        disabled={isAnalyzing}
-        onClick={onOpenFilePicker}
-        className="inline-flex items-center gap-1.5 rounded-md bg-sky-600 px-2.5 py-1.5 text-xs font-semibold text-white hover:bg-sky-500 disabled:cursor-not-allowed disabled:opacity-50"
-      >
-        <Upload className="h-3.5 w-3.5" />
-        <span>Open .CRX / .ZIP</span>
-      </button>
+      {/* Open Popover Menu */}
+      <div ref={menuRef} className="relative">
+        <button
+          type="button"
+          disabled={isAnalyzing}
+          onClick={() => setMenuOpen((prev) => !prev)}
+          className="inline-flex items-center gap-1.5 rounded-md bg-sky-600 px-2.5 py-1.5 text-xs font-semibold text-white hover:bg-sky-500 disabled:cursor-not-allowed disabled:opacity-50"
+        >
+          <Upload className="h-3.5 w-3.5" />
+          <span>Open</span>
+          <ChevronDown className="h-3.5 w-3.5 opacity-80" />
+        </button>
+
+        {menuOpen && (
+          <div className="absolute top-full left-0 z-40 mt-1.5 w-52 rounded-md border border-slate-700 bg-slate-900 py-1 shadow-xl">
+            <button
+              type="button"
+              onClick={() => {
+                setMenuOpen(false);
+                onOpenArchivePicker();
+              }}
+              className="flex w-full items-center gap-2 px-3 py-2 text-left text-xs text-slate-200 hover:bg-slate-800"
+            >
+              <Upload className="h-3.5 w-3.5 text-sky-400" />
+              <span>Open .CRX / .ZIP</span>
+            </button>
+
+            <button
+              type="button"
+              onClick={() => {
+                setMenuOpen(false);
+                onOpenFolderPicker();
+              }}
+              className="flex w-full items-center gap-2 px-3 py-2 text-left text-xs text-slate-200 hover:bg-slate-800"
+            >
+              <FolderOpen className="h-3.5 w-3.5 text-cyan-400" />
+              <span>Open Unpacked Folder</span>
+            </button>
+
+            <div className="my-1 border-t border-slate-800" />
+
+            <button
+              type="button"
+              disabled={!report}
+              onClick={() => {
+                setMenuOpen(false);
+                closeCurrentPackage();
+              }}
+              className="flex w-full items-center gap-2 px-3 py-2 text-left text-xs text-red-300 hover:bg-red-950/60 disabled:cursor-not-allowed disabled:opacity-40"
+            >
+              <XCircle className="h-3.5 w-3.5" />
+              <span>Close Extension</span>
+            </button>
+          </div>
+        )}
+      </div>
 
       {meta ? (
         <div className="flex min-w-0 items-center gap-2 rounded-md border border-slate-700/80 bg-slate-950/70 px-2.5 py-1 text-xs">
           <span
-            className="max-w-[210px] truncate font-semibold text-slate-100"
+            className="max-w-[200px] truncate font-semibold text-slate-100"
             title={
               meta.rawName && meta.rawName !== meta.name
                 ? `${meta.name} (raw: ${meta.rawName})`
@@ -124,7 +219,18 @@ export default function TopBar({ onOpenFilePicker }) {
           <span className="rounded bg-slate-800 px-1.5 py-0.5 font-mono text-[10px] font-semibold text-sky-300">
             MV{meta.manifestVersion ?? "?"}
           </span>
-          <span className="rounded bg-slate-800 px-1.5 py-0.5 font-mono text-[10px] text-slate-300">
+          <span
+            title={
+              meta.strippedWrapperDir
+                ? `Stripped wrapper folder: ${meta.strippedWrapperDir}/`
+                : `Source format: ${meta.format}`
+            }
+            className={
+              isFolder
+                ? "rounded border border-cyan-800/80 bg-cyan-950/80 px-1.5 py-0.5 font-mono text-[10px] font-semibold text-cyan-200"
+                : "rounded bg-slate-800 px-1.5 py-0.5 font-mono text-[10px] text-slate-300"
+            }
+          >
             {meta.format}
           </span>
 
@@ -132,7 +238,7 @@ export default function TopBar({ onOpenFilePicker }) {
             <button
               type="button"
               onClick={handleCopySha}
-              title={`Click to copy full SHA-256: ${meta.sha256}`}
+              title={`Click to copy full SHA-256${isFolder ? " folder fingerprint" : ""}: ${meta.sha256}`}
               className="inline-flex items-center gap-1 rounded bg-slate-800/90 px-1.5 py-0.5 font-mono text-[10px] text-slate-300 hover:bg-slate-700 hover:text-white"
             >
               <span>sha256:{shortSha}</span>
@@ -167,12 +273,8 @@ export default function TopBar({ onOpenFilePicker }) {
       <div className="flex-1" />
 
       <div
-        className={
-          tokenHigh
-            ? "rounded-md border border-amber-700/80 bg-amber-950/60 px-2.5 py-1 font-mono text-[11px] text-amber-200"
-            : "rounded-md border border-blue-900/80 bg-blue-950/60 px-2.5 py-1 font-mono text-[11px] text-blue-200"
-        }
-        title="Estimated Gemini prompt size for currently checked text files plus XML headers"
+        className={getTokenPillClasses(tokenStats.approxTokens, tokenStats.selectedCount)}
+        title="Estimated Gemini prompt budget (Green <= 80K, Amber <= 180K, Red > 180K tokens)"
       >
         Selected: {tokenStats.selectedCount} files (~{tokenStats.approxTokens.toLocaleString()} tokens)
       </div>
