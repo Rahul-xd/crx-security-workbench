@@ -47,6 +47,8 @@
 4. **Offline CSP Script-Tag Safety:** Never write a raw literal closing script tag inside any JS string, regex, or comment (split it if needed) so `modeCspPlugin`'s script-hashing regex never terminates early during `build:offline`.
 5. **UI-Free Engine Layer:** `src/engine/` must have zero React or DOM imports so it runs identically in Workers, main-thread fallback, and Vitest (v0.3).
 6. **CodeMirror CSS Contract (`src/index.css`):** Pre-defined classes ready for Batch 3 (`CodeViewer.jsx`): `.cm-sink-line`, `.cm-critical-line`, `.cm-jump-line`, `.cm-sink-gutter`, `.cm-sink-dot`, `.cm-sink-dot-critical`.
+7. **Zustand v5 Selector Stability:** Always use atomic selectors (`useWorkbenchStore((s) => s.field)`) or `useShallow` from `zustand/react/shallow`—never return unmemoized object/array literals from selectors (triggers infinite re-render loops in Zustand v5 + React 19).
+8. **CodeMirror 6 Position Safety:** Clamp all AST line numbers to `[1, doc.lines]`, convert to character offsets via `doc.line(n).from`, and deduplicate/sort ascending before building `Decoration.line` or `GutterMarker` sets.
 
 ---
 
