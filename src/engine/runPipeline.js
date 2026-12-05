@@ -10,13 +10,48 @@ import {
   classifyFile,
   assignPriorityGroup,
 } from "./vendorAndEntropy.js";
+import {
+  isMinifiedJs,
+  lightFormatJs,
+  normalizeJavaScriptTier1A,
+  formatJson,
+  formatHtmlOrCss,
+} from "./astNormalizer.js";
 import { analyzeJavaScriptFile, extractUrlsFromCss } from "./astAnalyzer.js";
 import { linkCrossContextFlows } from "./flowLinker.js";
 
+export const FORMAT_TIER_LIMITS = {
+  TIER_1A_MAX_BYTES: 350 * 1024,          // <= 350 KB: full AST deobfuscate + astring
+  TIER_1A_CUMULATIVE_CAP: 1.5 * 1024 * 1024, // 1.5 MB total Tier-1A budget per package
+  TIER_1B_MAX_BYTES: 1.2 * 1024 * 1024,   // 350 KB - 1.2 MB: fast lightFormatJs + single Acorn parse
+  TIER_2_MAX_BYTES: 2.5 * 1024 * 1024,    // 1.2 MB - 2.5 MB: single-pass raw Acorn + on-demand format
+};
+
 const JS_EXT_RE = /\.(js|mjs|cjs)$/i;
 const CSS_EXT_RE = /\.css$/i;
-const MAX_AUTO_AST_BYTES = 2.5 * 1024 * 1024; // 2.5 MB Tier-3 auto-AST cap
+const JSON_EXT_RE = /\.json$/i;
+const HTML_EXT_RE = /\.html?$/i;
 const SEVERITY_ORDER = { CRITICAL: 0, HIGH: 1, MEDIUM: 2, LOW: 3 };
+
+const BASE_FINDING_RULES = new Set([
+  "MANIFEST_MISSING",
+  "MANIFEST_RELAXED_JSON",
+  "MANIFEST_PARSE_ERROR",
+  "MANIFEST_DEBUGGER_OR_PROXY",
+  "MANIFEST_SETTINGS_OVERRIDE",
+  "MANIFEST_BROAD_EXTERNALLY_CONNECTABLE",
+  "MANIFEST_HIGH_PRIV_HOST_COMBO",
+  "MANIFEST_BROAD_OPTIONAL_HOSTS",
+  "MANIFEST_UNSAFE_CSP",
+  "MANIFEST_MAIN_WORLD_CS",
+  "MANIFEST_SANDBOX_PAGES",
+  "MANIFEST_BROAD_WAR",
+  "MANIFEST_MV2_LEGACY",
+  "MANIFEST_MISSING_ENTRYPOINT",
+  "BINARY_WASM_PRESENT",
+  "TROJAN_VENDOR_API",
+  "OBFUSCATED_OR_HIGH_ENTROPY",
+]);
 
 function yieldTick() {
   return new Promise((resolve) => setTimeout(resolve, 0));
@@ -28,8 +63,170 @@ function reportProgress(onProgress, stage, percent, detail) {
   }
 }
 
+function computeStatsFromFiles(files, cssUrls, durationMs) {
+  let textFiles = 0;
+  let binaryFiles = 0;
+  let wasmFiles = 0;
+  let vendorFiles = 0;
+  let localeFiles = 0;
+  let trojanVendorFiles = 0;
+  let obfuscatedFiles = 0;
+  let jsFilesParsed = 0;
+  let looseFallbacks = 0;
+  let skippedOversizedJs = 0;
+  let skippedVendorJs = 0;
+  let tier1AFiles = 0;
+  let tier1BFiles = 0;
+  let tier2Files = 0;
+  let tier3Files = 0;
+  let normalizedFiles = 0;
+  let forceScannedFiles = 0;
+
+  for (const file of files) {
+    if (file.isBinary) {
+      binaryFiles += 1;
+      if (file.isWasm) wasmFiles += 1;
+      continue;
+    }
+
+    textFiles += 1;
+    if (file.isVendor) vendorFiles += 1;
+    if (file.isLocale) localeFiles += 1;
+    if (file.hasTrojanApi) trojanVendorFiles += 1;
+    if (!file.isVendor && !file.isLocale && !file.isMeta && JS_EXT_RE.test(file.path) && (file.isObfuscated || file.highEntropy)) {
+      obfuscatedFiles += 1;
+    }
+
+    if (file.normalizationMode && file.normalizationMode !== "none") {
+      normalizedFiles += 1;
+    }
+    if (file.forceScanned) {
+      forceScannedFiles += 1;
+    }
+
+    if (file.formatTier === "1A") tier1AFiles += 1;
+    else if (file.formatTier === "1B") tier1BFiles += 1;
+    else if (file.formatTier === "2") tier2Files += 1;
+    else if (file.formatTier === "3") tier3Files += 1;
+
+    if (JS_EXT_RE.test(file.path)) {
+      if (file.parseMode === "strict" || file.parseMode === "loose" || file.parseMode === "regex-fallback") {
+        jsFilesParsed += 1;
+      }
+      if (file.parseMode === "loose") {
+        looseFallbacks += 1;
+      }
+      if (file.parseMode === "skipped-size") {
+        skippedOversizedJs += 1;
+      }
+      if (file.parseMode === "skipped-vendor" || file.parseMode === "skipped-noise") {
+        skippedVendorJs += 1;
+      }
+    }
+  }
+
+  return {
+    totalEntries: files.length,
+    textFiles,
+    binaryFiles,
+    wasmFiles,
+    vendorFiles,
+    localeFiles,
+    trojanVendorFiles,
+    obfuscatedFiles,
+    jsFilesParsed,
+    looseFallbacks,
+    skippedOversizedJs,
+    skippedVendorJs,
+    tier1AFiles,
+    tier1BFiles,
+    tier2Files,
+    tier3Files,
+    normalizedFiles,
+    forceScannedFiles,
+    cssUrlCount: cssUrls.length,
+    durationMs,
+  };
+}
+
+function applyDynamicContextsToFiles(dynamicContexts, fileByPath) {
+  const changedPaths = new Set();
+
+  for (const dyn of dynamicContexts) {
+    const target = fileByPath.get(dyn.file);
+    if (!target) continue;
+
+    if (!target.contexts.includes(dyn.context)) {
+      target.contexts = target.contexts.filter((c) => c !== "UNKNOWN");
+      target.contexts.push(dyn.context);
+      changedPaths.add(target.path);
+    }
+
+    if (dyn.isHtml && !target.isBinary && target.content) {
+      const offscreenSet = new Set([dyn.context]);
+      const extraMap = new Map();
+      propagateHtmlScriptContexts(target.path, target.content, offscreenSet, extraMap);
+      for (const [scriptPath, scriptCtxs] of extraMap.entries()) {
+        const scriptFile = fileByPath.get(scriptPath);
+        if (!scriptFile) continue;
+        for (const ctx of scriptCtxs) {
+          if (!scriptFile.contexts.includes(ctx)) {
+            scriptFile.contexts = scriptFile.contexts.filter((c) => c !== "UNKNOWN");
+            scriptFile.contexts.push(ctx);
+            changedPaths.add(scriptFile.path);
+          }
+        }
+      }
+    }
+  }
+
+  const updatedContextsByPath = [];
+  for (const p of changedPaths) {
+    const f = fileByPath.get(p);
+    if (f) updatedContextsByPath.push([p, [...f.contexts]]);
+  }
+  return updatedContextsByPath;
+}
+
+function computeManifestEntrypointsStatus(rawEntrypoints, fileByPath) {
+  return (rawEntrypoints ?? []).map((ep) => {
+    const f = fileByPath.get(ep.path);
+    if (!f) {
+      return { ...ep, status: "MISSING" };
+    }
+    const isSkipped =
+      !f.forceScanned &&
+      (f.isBinary ||
+        f.isVendor ||
+        f.isLocale ||
+        f.isMeta ||
+        f.isIgnoredByGlob ||
+        f.parseMode === "skipped-size" ||
+        Boolean(f.skippedReason));
+    return {
+      ...ep,
+      status: isSkipped ? "SKIPPED" : "INCLUDED",
+    };
+  });
+}
+
+function sortAndIdFindings(findings) {
+  const sorted = [...findings].sort((a, b) => {
+    const sevDiff = (SEVERITY_ORDER[a.severity] ?? 9) - (SEVERITY_ORDER[b.severity] ?? 9);
+    if (sevDiff !== 0) return sevDiff;
+    const fileDiff = a.file.localeCompare(b.file);
+    if (fileDiff !== 0) return fileDiff;
+    return a.line - b.line;
+  });
+
+  return sorted.map((f, index) => ({
+    ...f,
+    id: `finding-${index + 1}`,
+  }));
+}
+
 /**
- * Pure, UI-free v0.2 analysis pipeline.
+ * Pure, UI-free v0.2 analysis pipeline with 4-tier JS formatting/normalization budgets.
  * Accepts either an archive ArrayBuffer (.crx/.zip) or `{ kind: "folder", folderName, entries }`.
  */
 export async function runPipeline(input, options = {}) {
@@ -59,7 +256,7 @@ export async function runPipeline(input, options = {}) {
     ? await prepareFolderEntries(input.entries)
     : await unpackCrx(input);
 
-  reportProgress(onProgress, "manifest", 22, "Auditing manifest.json and mapping execution contexts...");
+  reportProgress(onProgress, "manifest", 20, "Auditing manifest.json and mapping execution contexts...");
 
   const manifestEntry = unpacked.entries.find(
     (e) => !e.isBinary && e.path === "manifest.json"
@@ -68,6 +265,7 @@ export async function runPipeline(input, options = {}) {
   let manifest = {};
   let manifestFormattedText = "";
   let manifestParseStatus = "missing";
+  let manifestWasFormatted = false;
   const preManifestFindings = [];
 
   if (!manifestEntry || manifestEntry.content === null) {
@@ -88,6 +286,7 @@ export async function runPipeline(input, options = {}) {
     if (parsedManifest.parseStatus === "strict" || parsedManifest.parseStatus === "relaxed") {
       manifestEntry.rawContent = manifestEntry.content;
       manifestEntry.content = parsedManifest.formattedContent;
+      manifestWasFormatted = true;
     }
 
     if (parsedManifest.parseStatus === "relaxed") {
@@ -117,7 +316,7 @@ export async function runPipeline(input, options = {}) {
     manifestFormattedText
   );
 
-  reportProgress(onProgress, "classify", 30, "Fingerprinting vendor bundles, locales, entropy, and Trojan APIs...");
+  reportProgress(onProgress, "classify", 28, "Fingerprinting vendor bundles, locales, entropy, and Trojan APIs...");
 
   const allPaths = unpacked.entries.map((e) => e.path);
   const repeatedChunkPaths = detectRepeatedChunkPaths(allPaths);
@@ -132,6 +331,9 @@ export async function runPipeline(input, options = {}) {
       compiledGlobs,
     });
 
+    const isJs = !entry.isBinary && JS_EXT_RE.test(entry.path);
+    const isManifestPretty = entry.path === "manifest.json" && manifestWasFormatted;
+
     const fileObj = {
       path: entry.path,
       isBinary: entry.isBinary,
@@ -144,6 +346,11 @@ export async function runPipeline(input, options = {}) {
       skippedReason: entry.skippedReason,
       contexts,
       parseMode: entry.isBinary ? "binary" : "non-js",
+      formatTier: entry.isBinary ? "binary" : isJs ? "3" : "non-js",
+      normalizationMode: isManifestPretty ? "json-pretty" : "none",
+      deobfuscationStats: null,
+      isMinified: isJs ? isMinifiedJs(entry.content ?? "") : false,
+      forceScanned: false,
       sinks: [],
       ...classification,
       priorityGroup: "noise_assets",
@@ -160,19 +367,9 @@ export async function runPipeline(input, options = {}) {
   const cssUrls = [];
   const allDynamicContexts = [];
 
-  let wasmFiles = 0;
-  let binaryFiles = 0;
-  let textFiles = 0;
-  let vendorFiles = 0;
-  let localeFiles = 0;
-  let trojanVendorFiles = 0;
-  let obfuscatedFiles = 0;
-
   for (const file of files) {
     if (file.isBinary) {
-      binaryFiles += 1;
       if (file.isWasm) {
-        wasmFiles += 1;
         findings.push({
           severity: "MEDIUM",
           ruleId: "BINARY_WASM_PRESENT",
@@ -185,12 +382,7 @@ export async function runPipeline(input, options = {}) {
       continue;
     }
 
-    textFiles += 1;
-    if (file.isVendor) vendorFiles += 1;
-    if (file.isLocale) localeFiles += 1;
-
     if (file.hasTrojanApi) {
-      trojanVendorFiles += 1;
       findings.push({
         severity: "HIGH",
         ruleId: "TROJAN_VENDOR_API",
@@ -208,7 +400,6 @@ export async function runPipeline(input, options = {}) {
       !file.isMeta &&
       (file.isObfuscated || file.highEntropy)
     ) {
-      obfuscatedFiles += 1;
       const details = [];
       if (file.highEntropy) details.push(`entropy=${file.entropy}`);
       if (file.isObfuscated) details.push(...file.obfuscationReasons);
@@ -235,25 +426,26 @@ export async function runPipeline(input, options = {}) {
   }
 
   const jsFiles = files.filter((f) => !f.isBinary && JS_EXT_RE.test(f.path));
-  let jsFilesParsed = 0;
-  let looseFallbacks = 0;
-  let skippedOversizedJs = 0;
-  let skippedVendorJs = 0;
+  let tier1ACumulativeBytes = 0;
 
   for (let i = 0; i < jsFiles.length; i++) {
     const file = jsFiles[i];
-    const pct = 34 + Math.round(((i + 1) / Math.max(jsFiles.length, 1)) * 54);
-    reportProgress(onProgress, "analyze", pct, `Scanning ${file.path}...`);
+    const pct = 32 + Math.round(((i + 1) / Math.max(jsFiles.length, 1)) * 56);
+    reportProgress(onProgress, "analyze", pct, `Analyzing ${file.path}...`);
 
+    // Tier 3: Vendor / Locale / Meta / Custom-Glob JS
     if (file.isVendor || file.isLocale || file.isMeta || file.isIgnoredByGlob) {
+      file.formatTier = "3";
       file.parseMode = file.isVendor ? "skipped-vendor" : "skipped-noise";
-      skippedVendorJs += 1;
+      file.normalizationMode = "none";
       continue;
     }
 
-    if (file.bytes > MAX_AUTO_AST_BYTES || file.skippedReason) {
+    // Tier 3: Oversized JS (> 2.5 MB or uninflated > 5 MB)
+    if (file.bytes > FORMAT_TIER_LIMITS.TIER_2_MAX_BYTES || file.skippedReason) {
+      file.formatTier = "3";
       file.parseMode = "skipped-size";
-      skippedOversizedJs += 1;
+      file.normalizationMode = "none";
       findings.push({
         severity: "LOW",
         ruleId: "JS_SKIPPED_OVERSIZED",
@@ -265,14 +457,58 @@ export async function runPipeline(input, options = {}) {
       continue;
     }
 
+    const rawSource = file.content ?? "";
+
+    // Tier 1A: <= 350 KB custom JS within 1.5 MB cumulative package budget
+    if (
+      file.bytes <= FORMAT_TIER_LIMITS.TIER_1A_MAX_BYTES &&
+      tier1ACumulativeBytes + file.bytes <= FORMAT_TIER_LIMITS.TIER_1A_CUMULATIVE_CAP
+    ) {
+      file.formatTier = "1A";
+      tier1ACumulativeBytes += file.bytes;
+
+      const norm = normalizeJavaScriptTier1A(rawSource);
+      const transformCount =
+        norm.stats.foldedConcats +
+        norm.stats.decodedEscapes +
+        norm.stats.decodedAtob +
+        norm.stats.decodedCharCode +
+        norm.stats.unwrappedProps;
+
+      if (norm.ok && norm.content !== null && (file.isMinified || transformCount > 0)) {
+        file.rawContent = rawSource;
+        file.content = norm.content;
+        file.normalizationMode = "ast-astring";
+        file.deobfuscationStats = norm.stats;
+      } else if (!norm.ok && file.isMinified) {
+        file.rawContent = rawSource;
+        file.content = lightFormatJs(rawSource);
+        file.normalizationMode = "light-format";
+        file.deobfuscationStats = null;
+      } else {
+        file.normalizationMode = "none";
+      }
+    }
+    // Tier 1B: 350 KB - 1.2 MB (or Tier 1A cumulative overflow) -> fast O(N) lightFormatJs if minified
+    else if (file.bytes <= FORMAT_TIER_LIMITS.TIER_1B_MAX_BYTES) {
+      file.formatTier = "1B";
+      if (file.isMinified) {
+        file.rawContent = rawSource;
+        file.content = lightFormatJs(rawSource);
+        file.normalizationMode = "light-format";
+      } else {
+        file.normalizationMode = "none";
+      }
+    }
+    // Tier 2: 1.2 MB - 2.5 MB -> single-pass raw AST scan, on-demand format button in UI
+    else {
+      file.formatTier = "2";
+      file.normalizationMode = "none";
+    }
+
     const res = analyzeJavaScriptFile(file.path, file.content ?? "", file.contexts[0] ?? "UNKNOWN");
-    jsFilesParsed += 1;
     file.parseMode = res.parseMode;
     file.sinks = res.sinks;
-
-    if (res.parseMode === "loose") {
-      looseFallbacks += 1;
-    }
 
     endpoints.push(...res.endpoints);
     findings.push(...res.findings);
@@ -285,33 +521,8 @@ export async function runPipeline(input, options = {}) {
   }
 
   // Apply dynamically discovered contexts (executeScript & offscreen.createDocument)
-  for (const dyn of allDynamicContexts) {
-    const target = fileByPath.get(dyn.file);
-    if (!target) continue;
+  applyDynamicContextsToFiles(allDynamicContexts, fileByPath);
 
-    if (!target.contexts.includes(dyn.context)) {
-      target.contexts = target.contexts.filter((c) => c !== "UNKNOWN");
-      target.contexts.push(dyn.context);
-    }
-
-    if (dyn.isHtml && !target.isBinary && target.content) {
-      const offscreenSet = new Set([dyn.context]);
-      const extraMap = new Map();
-      propagateHtmlScriptContexts(target.path, target.content, offscreenSet, extraMap);
-      for (const [scriptPath, scriptCtxs] of extraMap.entries()) {
-        const scriptFile = fileByPath.get(scriptPath);
-        if (!scriptFile) continue;
-        for (const ctx of scriptCtxs) {
-          if (!scriptFile.contexts.includes(ctx)) {
-            scriptFile.contexts = scriptFile.contexts.filter((c) => c !== "UNKNOWN");
-            scriptFile.contexts.push(ctx);
-          }
-        }
-      }
-    }
-  }
-
-  // Refresh endpoint, finding, and URL primary contexts after dynamic propagation
   const primaryContextByPath = new Map(
     files.map((f) => [f.path, f.contexts[0] ?? "UNKNOWN"])
   );
@@ -331,41 +542,16 @@ export async function runPipeline(input, options = {}) {
     u.context = primaryContextByPath.get(u.file) ?? u.context;
   }
 
-  // Finalize manifest entrypoint cross-check status (INCLUDED / SKIPPED / MISSING)
-  const manifestEntrypoints = (manifestSummary.manifestEntrypoints ?? []).map((ep) => {
-    const f = fileByPath.get(ep.path);
-    if (!f) {
-      return { ...ep, status: "MISSING" };
-    }
-    const isSkipped =
-      f.isBinary ||
-      f.isVendor ||
-      f.isLocale ||
-      f.isMeta ||
-      f.isIgnoredByGlob ||
-      f.parseMode === "skipped-size" ||
-      Boolean(f.skippedReason);
-    return {
-      ...ep,
-      status: isSkipped ? "SKIPPED" : "INCLUDED",
-    };
-  });
+  const manifestEntrypoints = computeManifestEntrypointsStatus(
+    manifestSummary.manifestEntrypoints,
+    fileByPath
+  );
 
   reportProgress(onProgress, "link", 92, "Linking cross-context flows and ranking risks...");
   const flows = linkCrossContextFlows(endpoints);
-
-  findings.sort((a, b) => {
-    const sevDiff = (SEVERITY_ORDER[a.severity] ?? 9) - (SEVERITY_ORDER[b.severity] ?? 9);
-    if (sevDiff !== 0) return sevDiff;
-    const fileDiff = a.file.localeCompare(b.file);
-    if (fileDiff !== 0) return fileDiff;
-    return a.line - b.line;
-  });
-
-  const normalizedFindings = findings.map((f, index) => ({
-    id: `finding-${index + 1}`,
-    ...f,
-  }));
+  const normalizedFindings = sortAndIdFindings(findings);
+  const durationMs = Math.round(performance.now() - start);
+  const stats = computeStatsFromFiles(files, cssUrls, durationMs);
 
   reportProgress(onProgress, "done", 100, "Analysis complete.");
 
@@ -389,21 +575,304 @@ export async function runPipeline(input, options = {}) {
     findings: normalizedFindings,
     urls,
     cssUrls,
-    stats: {
-      totalEntries: files.length,
-      textFiles,
-      binaryFiles,
-      wasmFiles,
-      vendorFiles,
-      localeFiles,
-      trojanVendorFiles,
-      obfuscatedFiles,
-      jsFilesParsed,
-      looseFallbacks,
-      skippedOversizedJs,
-      skippedVendorJs,
-      cssUrlCount: cssUrls.length,
-      durationMs: Math.round(performance.now() - start),
-    },
+    stats,
+  };
+}
+
+/**
+ * Builds the stateful worker / fallback cache from an AnalysisReport so single-file
+ * on-demand mutations (NORMALIZE_FILE, FORCE_SCAN_FILE) never re-unpack the package.
+ */
+export function createPackageCacheFromReport(report) {
+  const filesByPath = new Map();
+  const fileOrder = [];
+
+  for (const file of report.files ?? []) {
+    filesByPath.set(file.path, file);
+    fileOrder.push(file.path);
+  }
+
+  const baseFindings = [];
+  const astFindingsByFile = new Map();
+
+  for (const item of report.findings ?? []) {
+    if (BASE_FINDING_RULES.has(item.ruleId)) {
+      baseFindings.push(item);
+    } else {
+      if (!astFindingsByFile.has(item.file)) astFindingsByFile.set(item.file, []);
+      astFindingsByFile.get(item.file).push(item);
+    }
+  }
+
+  const endpointsByFile = new Map();
+  for (const ep of report.endpoints ?? []) {
+    if (!endpointsByFile.has(ep.file)) endpointsByFile.set(ep.file, []);
+    endpointsByFile.get(ep.file).push(ep);
+  }
+
+  const urlsByFile = new Map();
+  for (const u of report.urls ?? []) {
+    if (!urlsByFile.has(u.file)) urlsByFile.set(u.file, []);
+    urlsByFile.get(u.file).push(u);
+  }
+
+  const cssUrlsByFile = new Map();
+  for (const u of report.cssUrls ?? []) {
+    if (!cssUrlsByFile.has(u.file)) cssUrlsByFile.set(u.file, []);
+    cssUrlsByFile.get(u.file).push(u);
+  }
+
+  return {
+    metadata: report.metadata,
+    manifest: report.manifest,
+    runtime: report.runtime,
+    durationMs: report.stats?.durationMs ?? 0,
+    filesByPath,
+    fileOrder,
+    baseFindings,
+    astFindingsByFile,
+    endpointsByFile,
+    urlsByFile,
+    cssUrlsByFile,
+    pendingDynamicContexts: [],
+  };
+}
+
+/**
+ * On-demand single-file normalization / formatting and AST re-scan.
+ * `mode`: "auto" | "light" | "deep-ast" (for JS); JSON/HTML/CSS formatted automatically.
+ */
+export function normalizeAndRescanFile(fileObj, mode = "auto") {
+  if (!fileObj) {
+    throw new Error("Target file not found in active package cache.");
+  }
+  if (fileObj.isBinary) {
+    throw new Error("Binary assets cannot be formatted.");
+  }
+  if (fileObj.skippedReason === "exceeds_single_text_limit" && !fileObj.content && !fileObj.rawContent) {
+    throw new Error("File exceeded the 5 MB unpack cap and was not inflated.");
+  }
+
+  const source = fileObj.rawContent !== null && fileObj.rawContent !== undefined
+    ? fileObj.rawContent
+    : fileObj.content ?? "";
+
+  let warning = null;
+
+  if (JS_EXT_RE.test(fileObj.path)) {
+    const wantDeepAst =
+      mode === "deep-ast" ||
+      (mode === "auto" && fileObj.bytes <= FORMAT_TIER_LIMITS.TIER_1A_MAX_BYTES);
+
+    if (wantDeepAst) {
+      const norm = normalizeJavaScriptTier1A(source);
+      if (norm.ok && norm.content !== null) {
+        fileObj.rawContent = source;
+        fileObj.content = norm.content;
+        fileObj.normalizationMode = "ast-astring";
+        fileObj.deobfuscationStats = norm.stats;
+      } else {
+        fileObj.rawContent = source;
+        fileObj.content = lightFormatJs(source);
+        fileObj.normalizationMode = "light-format";
+        fileObj.deobfuscationStats = null;
+        warning = `Strict AST deobfuscation fell back to fast lexer formatting (${norm.error}).`;
+      }
+    } else {
+      fileObj.rawContent = source;
+      fileObj.content = lightFormatJs(source);
+      fileObj.normalizationMode = "light-format";
+      fileObj.deobfuscationStats = null;
+    }
+
+    const astResult = analyzeJavaScriptFile(
+      fileObj.path,
+      fileObj.content ?? "",
+      fileObj.contexts[0] ?? "UNKNOWN"
+    );
+    fileObj.parseMode = astResult.parseMode;
+    fileObj.sinks = astResult.sinks;
+
+    if (fileObj.formatTier === "3") {
+      fileObj.forceScanned = true;
+    }
+
+    return {
+      file: fileObj,
+      astResult,
+      cssUrls: null,
+      warning,
+    };
+  }
+
+  if (JSON_EXT_RE.test(fileObj.path)) {
+    const formatted = formatJson(source);
+    if (!formatted.ok) {
+      throw new Error(`Could not format JSON: ${formatted.error}`);
+    }
+    fileObj.rawContent = source;
+    fileObj.content = formatted.content;
+    fileObj.normalizationMode = "json-pretty";
+    return {
+      file: fileObj,
+      astResult: null,
+      cssUrls: null,
+      warning: null,
+    };
+  }
+
+  if (HTML_EXT_RE.test(fileObj.path) || CSS_EXT_RE.test(fileObj.path)) {
+    const formatted = formatHtmlOrCss(fileObj.path, source);
+    if (!formatted.ok) {
+      throw new Error(formatted.error || "Failed to format file.");
+    }
+    fileObj.rawContent = source;
+    fileObj.content = formatted.content;
+    fileObj.normalizationMode = formatted.mode;
+
+    const updatedCssUrls = CSS_EXT_RE.test(fileObj.path)
+      ? extractUrlsFromCss(fileObj.path, fileObj.content, fileObj.contexts[0] ?? "UNKNOWN")
+      : null;
+
+    return {
+      file: fileObj,
+      astResult: null,
+      cssUrls: updatedCssUrls,
+      warning: null,
+    };
+  }
+
+  return {
+    file: fileObj,
+    astResult: null,
+    cssUrls: null,
+    warning: "Formatting is supported for JavaScript, JSON, HTML, and CSS files.",
+  };
+}
+
+/**
+ * Forces an AST scan (with optional fast lightFormatJs first) on a skipped Tier-3,
+ * vendor, locale, or oversized JS file.
+ */
+export function forceScanFile(fileObj, options = {}) {
+  const { formatFirst = true } = options;
+
+  if (!fileObj) {
+    throw new Error("Target file not found in active package cache.");
+  }
+  if (fileObj.isBinary) {
+    throw new Error("Binary assets cannot be AST-scanned.");
+  }
+  if (!JS_EXT_RE.test(fileObj.path)) {
+    throw new Error("Force AST scan applies only to JavaScript files.");
+  }
+  if (fileObj.skippedReason === "exceeds_single_text_limit" && !fileObj.content && !fileObj.rawContent) {
+    throw new Error("File exceeded the 5 MB unpack cap and was not inflated.");
+  }
+
+  const source = fileObj.rawContent !== null && fileObj.rawContent !== undefined
+    ? fileObj.rawContent
+    : fileObj.content ?? "";
+
+  if (formatFirst && fileObj.normalizationMode === "none" && isMinifiedJs(source)) {
+    fileObj.rawContent = source;
+    fileObj.content = lightFormatJs(source);
+    fileObj.normalizationMode = "light-format";
+  }
+
+  const astResult = analyzeJavaScriptFile(
+    fileObj.path,
+    fileObj.content ?? "",
+    fileObj.contexts[0] ?? "UNKNOWN"
+  );
+
+  fileObj.parseMode = astResult.parseMode;
+  fileObj.sinks = astResult.sinks;
+  fileObj.forceScanned = true;
+
+  return {
+    file: fileObj,
+    astResult,
+    warning: null,
+  };
+}
+
+/**
+ * Recomputes package-wide flows, findings, urls, cssUrls, manifestEntrypoints, and stats
+ * directly from the stateful cache after a single-file normalize or force-scan mutation.
+ */
+export function rebuildDerivedPackageData(cache) {
+  const files = cache.fileOrder
+    .map((p) => cache.filesByPath.get(p))
+    .filter(Boolean);
+
+  const updatedContextsByPath =
+    cache.pendingDynamicContexts.length > 0
+      ? applyDynamicContextsToFiles(cache.pendingDynamicContexts, cache.filesByPath)
+      : [];
+  cache.pendingDynamicContexts = [];
+
+  const primaryContextByPath = new Map(
+    files.map((f) => [f.path, f.contexts[0] ?? "UNKNOWN"])
+  );
+
+  const endpoints = [];
+  for (const list of cache.endpointsByFile.values()) {
+    for (const ep of list) {
+      ep.context = primaryContextByPath.get(ep.file) ?? ep.context;
+      endpoints.push(ep);
+    }
+  }
+
+  const urls = [];
+  for (const list of cache.urlsByFile.values()) {
+    for (const u of list) {
+      u.context = primaryContextByPath.get(u.file) ?? u.context;
+      urls.push(u);
+    }
+  }
+
+  const cssUrls = [];
+  for (const list of cache.cssUrlsByFile.values()) {
+    for (const u of list) {
+      u.context = primaryContextByPath.get(u.file) ?? u.context;
+      cssUrls.push(u);
+    }
+  }
+
+  const combinedFindings = [...cache.baseFindings];
+  for (const list of cache.astFindingsByFile.values()) {
+    for (const item of list) {
+      if (item.file !== "manifest.json") {
+        item.context = primaryContextByPath.get(item.file) ?? item.context;
+      }
+      combinedFindings.push(item);
+    }
+  }
+
+  const flows = linkCrossContextFlows(endpoints);
+  const findings = sortAndIdFindings(combinedFindings);
+  const manifestEntrypoints = computeManifestEntrypointsStatus(
+    cache.metadata?.manifestEntrypoints,
+    cache.filesByPath
+  );
+  if (cache.metadata) {
+    cache.metadata = {
+      ...cache.metadata,
+      manifestEntrypoints,
+    };
+  }
+
+  const stats = computeStatsFromFiles(files, cssUrls, cache.durationMs);
+
+  return {
+    updatedContextsByPath,
+    endpoints,
+    flows,
+    findings,
+    urls,
+    cssUrls,
+    manifestEntrypoints,
+    stats,
   };
 }

@@ -1,20 +1,33 @@
-import { runPipeline } from "../engine/runPipeline.js";
+import {
+  runPipeline,
+  createPackageCacheFromReport,
+  normalizeAndRescanFile,
+  forceScanFile,
+  rebuildDerivedPackageData,
+} from "../engine/runPipeline.js";
 
-// Stateful worker cache for the currently open package (cleared on new load or CLOSE_PACKAGE)
-const cachedFilesByPath = new Map();
-let cachedMetadata = null;
+// Stateful worker cache for the active package (cleared on new load or CLOSE_PACKAGE)
+let packageCache = null;
 
 function clearWorkerCache() {
-  cachedFilesByPath.clear();
-  cachedMetadata = null;
+  packageCache = null;
 }
 
-function populateWorkerCache(report) {
-  clearWorkerCache();
-  if (!report || !Array.isArray(report.files)) return;
-  cachedMetadata = report.metadata ?? null;
-  for (const file of report.files) {
-    cachedFilesByPath.set(file.path, file);
+function applySingleFileMutationToCache(path, mutationResult) {
+  if (!packageCache) return;
+
+  if (mutationResult.astResult) {
+    const res = mutationResult.astResult;
+    packageCache.endpointsByFile.set(path, res.endpoints);
+    packageCache.astFindingsByFile.set(path, res.findings);
+    packageCache.urlsByFile.set(path, res.urls);
+    if (res.dynamicContexts && res.dynamicContexts.length > 0) {
+      packageCache.pendingDynamicContexts.push(...res.dynamicContexts);
+    }
+  }
+
+  if (mutationResult.cssUrls !== null && mutationResult.cssUrls !== undefined) {
+    packageCache.cssUrlsByFile.set(path, mutationResult.cssUrls);
   }
 }
 
@@ -68,7 +81,7 @@ self.onmessage = async (event) => {
         },
       });
 
-      populateWorkerCache(report);
+      packageCache = createPackageCacheFromReport(report);
 
       self.postMessage({
         type: "RESULT",
@@ -77,6 +90,72 @@ self.onmessage = async (event) => {
       });
     } catch (err) {
       clearWorkerCache();
+      self.postMessage({
+        type: "ERROR",
+        requestId,
+        error: err instanceof Error ? err.message : String(err),
+      });
+    }
+    return;
+  }
+
+  if (msg.type === "NORMALIZE_FILE") {
+    const { requestId, path, mode = "auto" } = msg;
+    try {
+      if (!packageCache) {
+        throw new Error("No active package is cached in the worker. Please re-open the extension.");
+      }
+      const fileObj = packageCache.filesByPath.get(path);
+      if (!fileObj) {
+        throw new Error(`File "${path}" was not found in the active package.`);
+      }
+
+      const mutationResult = normalizeAndRescanFile(fileObj, mode);
+      applySingleFileMutationToCache(path, mutationResult);
+      const derived = rebuildDerivedPackageData(packageCache);
+
+      self.postMessage({
+        type: "FILE_UPDATED",
+        requestId,
+        path,
+        updatedFile: mutationResult.file,
+        warning: mutationResult.warning,
+        ...derived,
+      });
+    } catch (err) {
+      self.postMessage({
+        type: "ERROR",
+        requestId,
+        error: err instanceof Error ? err.message : String(err),
+      });
+    }
+    return;
+  }
+
+  if (msg.type === "FORCE_SCAN_FILE") {
+    const { requestId, path, formatFirst = true } = msg;
+    try {
+      if (!packageCache) {
+        throw new Error("No active package is cached in the worker. Please re-open the extension.");
+      }
+      const fileObj = packageCache.filesByPath.get(path);
+      if (!fileObj) {
+        throw new Error(`File "${path}" was not found in the active package.`);
+      }
+
+      const mutationResult = forceScanFile(fileObj, { formatFirst });
+      applySingleFileMutationToCache(path, mutationResult);
+      const derived = rebuildDerivedPackageData(packageCache);
+
+      self.postMessage({
+        type: "FILE_UPDATED",
+        requestId,
+        path,
+        updatedFile: mutationResult.file,
+        warning: mutationResult.warning,
+        ...derived,
+      });
+    } catch (err) {
       self.postMessage({
         type: "ERROR",
         requestId,

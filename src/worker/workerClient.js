@@ -1,5 +1,11 @@
 import AnalysisWorker from "virtual:analysis-worker";
-import { runPipeline } from "../engine/runPipeline.js";
+import {
+  runPipeline,
+  createPackageCacheFromReport,
+  normalizeAndRescanFile,
+  forceScanFile,
+  rebuildDerivedPackageData,
+} from "../engine/runPipeline.js";
 
 const HANDSHAKE_TIMEOUT_MS = 1500;
 
@@ -9,20 +15,27 @@ let requestCounter = 0;
 const pendingRequests = new Map();
 
 // Mirrored stateful cache when running in file:// main-thread fallback mode
-const fallbackFilesByPath = new Map();
-let fallbackMetadata = null;
+let fallbackPackageCache = null;
 
 function clearFallbackCache() {
-  fallbackFilesByPath.clear();
-  fallbackMetadata = null;
+  fallbackPackageCache = null;
 }
 
-function populateFallbackCache(report) {
-  clearFallbackCache();
-  if (!report || !Array.isArray(report.files)) return;
-  fallbackMetadata = report.metadata ?? null;
-  for (const file of report.files) {
-    fallbackFilesByPath.set(file.path, file);
+function applySingleFileMutationToFallbackCache(path, mutationResult) {
+  if (!fallbackPackageCache) return;
+
+  if (mutationResult.astResult) {
+    const res = mutationResult.astResult;
+    fallbackPackageCache.endpointsByFile.set(path, res.endpoints);
+    fallbackPackageCache.astFindingsByFile.set(path, res.findings);
+    fallbackPackageCache.urlsByFile.set(path, res.urls);
+    if (res.dynamicContexts && res.dynamicContexts.length > 0) {
+      fallbackPackageCache.pendingDynamicContexts.push(...res.dynamicContexts);
+    }
+  }
+
+  if (mutationResult.cssUrls !== null && mutationResult.cssUrls !== undefined) {
+    fallbackPackageCache.cssUrlsByFile.set(path, mutationResult.cssUrls);
   }
 }
 
@@ -65,6 +78,20 @@ function attachWorkerListeners(worker) {
       pending.resolve(true);
     } else if (msg.type === "RESULT") {
       pending.resolve(msg.report);
+    } else if (msg.type === "FILE_UPDATED") {
+      pending.resolve({
+        path: msg.path,
+        updatedFile: msg.updatedFile,
+        updatedContextsByPath: msg.updatedContextsByPath ?? [],
+        endpoints: msg.endpoints,
+        flows: msg.flows,
+        findings: msg.findings,
+        urls: msg.urls,
+        cssUrls: msg.cssUrls,
+        manifestEntrypoints: msg.manifestEntrypoints,
+        stats: msg.stats,
+        warning: msg.warning ?? null,
+      });
     } else if (msg.type === "ERROR") {
       pending.reject(new Error(msg.error || "Analysis worker failed."));
     }
@@ -168,7 +195,7 @@ export async function analyzePackage(arrayBuffer, options = {}) {
     onProgress,
     yieldToMain: true,
   });
-  populateFallbackCache(report);
+  fallbackPackageCache = createPackageCacheFromReport(report);
 
   return {
     report,
@@ -188,7 +215,6 @@ export async function analyzeFolder(entries, options = {}) {
     clearFallbackCache();
     const requestId = nextRequestId("analyze-folder");
 
-    // Collect unique non-empty ArrayBuffers for zero-copy transfer
     const transferSet = new Set();
     for (const item of entries ?? []) {
       if (item && item.buffer instanceof ArrayBuffer && item.buffer.byteLength > 0) {
@@ -231,10 +257,116 @@ export async function analyzeFolder(entries, options = {}) {
       yieldToMain: true,
     }
   );
-  populateFallbackCache(report);
+  fallbackPackageCache = createPackageCacheFromReport(report);
 
   return {
     report,
+    runtime: "main-thread-fallback",
+  };
+}
+
+/**
+ * Formats/deobfuscates a single cached file on demand (`mode`: "auto" | "light" | "deep-ast")
+ * and returns only the mutated file plus recomputed derived package data.
+ */
+export async function normalizeFileInPackage(path, options = {}) {
+  const { mode = "auto" } = options;
+
+  if (workerStatus === "ready" && workerInstance) {
+    const requestId = nextRequestId("normalize");
+    const delta = await new Promise((resolve, reject) => {
+      pendingRequests.set(requestId, {
+        resolve,
+        reject,
+        timeoutId: null,
+        onProgress: null,
+      });
+
+      workerInstance.postMessage({
+        type: "NORMALIZE_FILE",
+        requestId,
+        path,
+        mode,
+      });
+    });
+
+    return {
+      ...delta,
+      runtime: "worker",
+    };
+  }
+
+  if (!fallbackPackageCache) {
+    throw new Error("No active package is cached. Please re-open the extension.");
+  }
+
+  const fileObj = fallbackPackageCache.filesByPath.get(path);
+  if (!fileObj) {
+    throw new Error(`File "${path}" was not found in the active package.`);
+  }
+
+  const mutationResult = normalizeAndRescanFile(fileObj, mode);
+  applySingleFileMutationToFallbackCache(path, mutationResult);
+  const derived = rebuildDerivedPackageData(fallbackPackageCache);
+
+  return {
+    path,
+    updatedFile: { ...mutationResult.file },
+    warning: mutationResult.warning,
+    ...derived,
+    runtime: "main-thread-fallback",
+  };
+}
+
+/**
+ * Forces an AST scan (with optional fast lightFormatJs first) on a skipped Tier-3,
+ * vendor, locale, or oversized JS file without re-unpacking the archive.
+ */
+export async function forceScanFileInPackage(path, options = {}) {
+  const { formatFirst = true } = options;
+
+  if (workerStatus === "ready" && workerInstance) {
+    const requestId = nextRequestId("force-scan");
+    const delta = await new Promise((resolve, reject) => {
+      pendingRequests.set(requestId, {
+        resolve,
+        reject,
+        timeoutId: null,
+        onProgress: null,
+      });
+
+      workerInstance.postMessage({
+        type: "FORCE_SCAN_FILE",
+        requestId,
+        path,
+        formatFirst,
+      });
+    });
+
+    return {
+      ...delta,
+      runtime: "worker",
+    };
+  }
+
+  if (!fallbackPackageCache) {
+    throw new Error("No active package is cached. Please re-open the extension.");
+  }
+
+  const fileObj = fallbackPackageCache.filesByPath.get(path);
+  if (!fileObj) {
+    throw new Error(`File "${path}" was not found in the active package.`);
+  }
+
+  const mutationResult = forceScanFile(fileObj, { formatFirst });
+  applySingleFileMutationToFallbackCache(path, mutationResult);
+  const derived = rebuildDerivedPackageData(fallbackPackageCache);
+
+  return {
+    path,
+    updatedFile: { ...mutationResult.file },
+    warning: mutationResult.warning,
+    ...derived,
     runtime: "main-thread-fallback",
   };
 }
@@ -270,10 +402,7 @@ export async function closePackage() {
 }
 
 export function getFallbackCachedPackage() {
-  return {
-    filesByPath: fallbackFilesByPath,
-    metadata: fallbackMetadata,
-  };
+  return fallbackPackageCache;
 }
 
 export function terminateAnalysisWorker() {

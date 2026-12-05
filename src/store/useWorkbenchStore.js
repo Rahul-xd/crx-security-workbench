@@ -3,6 +3,8 @@ import {
   analyzePackage,
   analyzeFolder,
   closePackage,
+  normalizeFileInPackage,
+  forceScanFileInPackage,
 } from "../worker/workerClient.js";
 import {
   estimateSelectedTokens,
@@ -23,6 +25,7 @@ import {
 
 const IGNORE_GLOBS_STORAGE_KEY = "ignore_globs";
 const SELECTION_RULES_STORAGE_KEY = "selection_rules";
+const WORD_WRAP_STORAGE_KEY = "word_wrap";
 
 const JS_EXT_RE = /\.(js|mjs|cjs|ts|jsx|tsx)$/i;
 const HTML_EXT_RE = /\.html?$/i;
@@ -52,6 +55,10 @@ let jumpNonceCounter = 0;
 function loadInitialIgnoreGlobs() {
   const saved = storageGet(IGNORE_GLOBS_STORAGE_KEY, null);
   return typeof saved === "string" ? saved : DEFAULT_IGNORE_GLOBS;
+}
+
+function loadInitialWordWrap() {
+  return storageGet(WORD_WRAP_STORAGE_KEY, "false") === "true";
 }
 
 function loadInitialSelectionRules() {
@@ -107,11 +114,6 @@ function buildRiskyPathSet(report) {
   return risky;
 }
 
-/**
- * Computes Core Custom / Selection Rules file inclusion set.
- * Always excludes binaries, respects ignore globs and type/scope/KB filters,
- * and keeps manifest.json included when present.
- */
 function computeSelectionForRules(report, rules, ignoreGlobsText) {
   const next = new Set();
   if (!report || !Array.isArray(report.files)) return next;
@@ -124,13 +126,11 @@ function computeSelectionForRules(report, rules, ignoreGlobsText) {
   for (const file of report.files) {
     if (file.isBinary) continue;
 
-    // manifest.json is always included under rules/Core Custom
     if (file.path === "manifest.json") {
       next.add(file.path);
       continue;
     }
 
-    // Check custom ignore globs dynamically so edits take effect immediately
     const globIgnored = matchesIgnoreGlobs(file.path, compiledGlobs);
     if (globIgnored) continue;
 
@@ -138,7 +138,6 @@ function computeSelectionForRules(report, rules, ignoreGlobsText) {
     if (file.isVendor && !rules.includeVendor) continue;
     if (file.isLocale && !rules.includeLocale) continue;
 
-    // DNR static ruleset JSONs belong to core security surface unless JSON is explicitly unchecked
     const isDnr = dnrRuleSet.has(file.path);
 
     if (JS_EXT_RE.test(file.path)) {
@@ -150,14 +149,12 @@ function computeSelectionForRules(report, rules, ignoreGlobsText) {
     } else if (CSS_EXT_RE.test(file.path)) {
       if (!rules.includeCss) continue;
     } else if (!isDnr) {
-      // Other text formats (txt/md/svg/xml): keep only when pages/styles core is enabled
       if (file.priorityGroup !== "pages_styles" && file.priorityGroup !== "manifest_dnr") {
         continue;
       }
     }
 
     if (maxBytes > 0 && file.bytes > maxBytes) continue;
-
     if (riskySet && !isDnr && !riskySet.has(file.path)) continue;
 
     next.add(file.path);
@@ -170,6 +167,46 @@ function computeCoreCustomSelection(report, ignoreGlobsText) {
   return computeSelectionForRules(report, DEFAULT_SELECTION_RULES, ignoreGlobsText);
 }
 
+/**
+ * Immutably merges a single-file FILE_UPDATED delta from the worker or fallback cache
+ * into the active AnalysisReport.
+ */
+function applyFileUpdatedDelta(report, delta) {
+  const contextUpdates = new Map(delta.updatedContextsByPath ?? []);
+  const nextFiles = report.files.map((file) => {
+    if (file.path === delta.path && delta.updatedFile) {
+      const updated = { ...delta.updatedFile };
+      if (contextUpdates.has(file.path)) {
+        updated.contexts = [...contextUpdates.get(file.path)];
+      }
+      return updated;
+    }
+    if (contextUpdates.has(file.path)) {
+      return {
+        ...file,
+        contexts: [...contextUpdates.get(file.path)],
+      };
+    }
+    return file;
+  });
+
+  const nextMetadata = delta.manifestEntrypoints
+    ? { ...report.metadata, manifestEntrypoints: delta.manifestEntrypoints }
+    : report.metadata;
+
+  return {
+    ...report,
+    metadata: nextMetadata,
+    files: nextFiles,
+    endpoints: delta.endpoints ?? report.endpoints,
+    flows: delta.flows ?? report.flows,
+    findings: delta.findings ?? report.findings,
+    urls: delta.urls ?? report.urls,
+    cssUrls: delta.cssUrls ?? report.cssUrls,
+    stats: delta.stats ?? report.stats,
+  };
+}
+
 export const useWorkbenchStore = create((set, get) => ({
   report: null,
   runtime: null,
@@ -179,6 +216,10 @@ export const useWorkbenchStore = create((set, get) => ({
   selectedPaths: new Set(),
   tokenStats: EMPTY_TOKEN_STATS,
   activePath: null,
+  activeViewMode: "canonical", // "canonical" | "raw"
+  busyFilePath: null,
+  fileActionNotice: null,
+  wordWrap: loadInitialWordWrap(),
   jumpTarget: null,
   rightTab: "flows",
   fileFilter: "",
@@ -196,6 +237,8 @@ export const useWorkbenchStore = create((set, get) => ({
 
     set({
       isAnalyzing: true,
+      busyFilePath: null,
+      fileActionNotice: null,
       error: null,
       progress: {
         stage: "read",
@@ -238,6 +281,9 @@ export const useWorkbenchStore = create((set, get) => ({
         selectedPaths,
         tokenStats,
         activePath,
+        activeViewMode: "canonical",
+        busyFilePath: null,
+        fileActionNotice: null,
         jumpTarget: null,
         rightTab: defaultTab,
         fileFilter: "",
@@ -250,6 +296,7 @@ export const useWorkbenchStore = create((set, get) => ({
       set({
         isAnalyzing: false,
         progress: null,
+        busyFilePath: null,
         error: err instanceof Error ? err.message : String(err),
       });
     }
@@ -264,6 +311,8 @@ export const useWorkbenchStore = create((set, get) => ({
 
     set({
       isAnalyzing: true,
+      busyFilePath: null,
+      fileActionNotice: null,
       error: null,
       progress: {
         stage: "read",
@@ -303,6 +352,9 @@ export const useWorkbenchStore = create((set, get) => ({
         selectedPaths,
         tokenStats,
         activePath,
+        activeViewMode: "canonical",
+        busyFilePath: null,
+        fileActionNotice: null,
         jumpTarget: null,
         rightTab: defaultTab,
         fileFilter: "",
@@ -315,6 +367,7 @@ export const useWorkbenchStore = create((set, get) => ({
       set({
         isAnalyzing: false,
         progress: null,
+        busyFilePath: null,
         error: err instanceof Error ? err.message : String(err),
       });
     }
@@ -331,6 +384,9 @@ export const useWorkbenchStore = create((set, get) => ({
       selectedPaths: new Set(),
       tokenStats: EMPTY_TOKEN_STATS,
       activePath: null,
+      activeViewMode: "canonical",
+      busyFilePath: null,
+      fileActionNotice: null,
       jumpTarget: null,
       rightTab: "flows",
       fileFilter: "",
@@ -341,17 +397,62 @@ export const useWorkbenchStore = create((set, get) => ({
   },
 
   setError: (message) =>
-    set({ error: message ? String(message) : null, isAnalyzing: false, progress: null }),
+    set({
+      error: message ? String(message) : null,
+      isAnalyzing: false,
+      progress: null,
+      busyFilePath: null,
+    }),
 
   clearError: () => set({ error: null }),
+
+  clearFileActionNotice: () => set({ fileActionNotice: null }),
 
   setActivePath: (path) => {
     const { report } = get();
     if (!report) return;
     const exists = report.files.some((f) => f.path === path);
     if (!exists) return;
-    // Clear jumpTarget so manually clicking a file never re-scrolls to a previous jump line
-    set({ activePath: path, jumpTarget: null });
+    // Reset to canonical formatted view and clear stale jump target / file notice
+    set({
+      activePath: path,
+      activeViewMode: "canonical",
+      jumpTarget: null,
+      fileActionNotice: null,
+    });
+  },
+
+  setActiveViewMode: (mode) => {
+    const { report, activePath } = get();
+    if (!report || !activePath) return;
+
+    if (mode !== "raw") {
+      set({ activeViewMode: "canonical" });
+      return;
+    }
+
+    const activeFile = report.files.find((f) => f.path === activePath);
+    if (
+      activeFile &&
+      !activeFile.isBinary &&
+      activeFile.rawContent !== null &&
+      activeFile.rawContent !== undefined &&
+      activeFile.rawContent !== activeFile.content
+    ) {
+      set({ activeViewMode: "raw", jumpTarget: null });
+    }
+  },
+
+  setWordWrap: (enabled) => {
+    const next = Boolean(enabled);
+    storageSet(WORD_WRAP_STORAGE_KEY, next ? "true" : "false");
+    set({ wordWrap: next });
+  },
+
+  toggleWordWrap: () => {
+    const next = !get().wordWrap;
+    storageSet(WORD_WRAP_STORAGE_KEY, next ? "true" : "false");
+    set({ wordWrap: next });
   },
 
   jumpToLocation: (path, line) => {
@@ -366,14 +467,109 @@ export const useWorkbenchStore = create((set, get) => ({
     );
     const nonce = ++jumpNonceCounter;
 
+    // Always snap to canonical view so AST line numbers align 1:1 with displayed lines
     set({
       activePath: path,
+      activeViewMode: "canonical",
+      fileActionNotice: null,
       jumpTarget: {
         path,
         line: safeLine,
         nonce,
       },
     });
+  },
+
+  normalizeActiveFile: async (mode = "auto") => {
+    const { report, activePath, isAnalyzing, busyFilePath } = get();
+    if (!report || !activePath || isAnalyzing || busyFilePath) return;
+
+    const targetPath = activePath;
+    const runId = activeRunCounter;
+
+    set({
+      busyFilePath: targetPath,
+      fileActionNotice: null,
+      error: null,
+    });
+
+    try {
+      const delta = await normalizeFileInPackage(targetPath, { mode });
+      if (runId !== activeRunCounter) return;
+
+      const currentState = get();
+      if (!currentState.report) {
+        set({ busyFilePath: null });
+        return;
+      }
+
+      const updatedReport = applyFileUpdatedDelta(currentState.report, delta);
+      const tokenStats = estimateSelectedTokens(
+        updatedReport,
+        currentState.selectedPaths
+      );
+
+      set({
+        report: updatedReport,
+        tokenStats,
+        busyFilePath: null,
+        activeViewMode: "canonical",
+        jumpTarget: null,
+        fileActionNotice: delta.warning || null,
+      });
+    } catch (err) {
+      if (runId !== activeRunCounter) return;
+      set({
+        busyFilePath: null,
+        error: err instanceof Error ? err.message : String(err),
+      });
+    }
+  },
+
+  forceScanActiveFile: async (formatFirst = true) => {
+    const { report, activePath, isAnalyzing, busyFilePath } = get();
+    if (!report || !activePath || isAnalyzing || busyFilePath) return;
+
+    const targetPath = activePath;
+    const runId = activeRunCounter;
+
+    set({
+      busyFilePath: targetPath,
+      fileActionNotice: null,
+      error: null,
+    });
+
+    try {
+      const delta = await forceScanFileInPackage(targetPath, { formatFirst });
+      if (runId !== activeRunCounter) return;
+
+      const currentState = get();
+      if (!currentState.report) {
+        set({ busyFilePath: null });
+        return;
+      }
+
+      const updatedReport = applyFileUpdatedDelta(currentState.report, delta);
+      const tokenStats = estimateSelectedTokens(
+        updatedReport,
+        currentState.selectedPaths
+      );
+
+      set({
+        report: updatedReport,
+        tokenStats,
+        busyFilePath: null,
+        activeViewMode: "canonical",
+        jumpTarget: null,
+        fileActionNotice: delta.warning || null,
+      });
+    } catch (err) {
+      if (runId !== activeRunCounter) return;
+      set({
+        busyFilePath: null,
+        error: err instanceof Error ? err.message : String(err),
+      });
+    }
   },
 
   setRightTab: (tab) => {
@@ -400,9 +596,12 @@ export const useWorkbenchStore = create((set, get) => ({
 
     const compiled = parseIgnoreGlobs(nextGlobs);
     const dnrRuleSet = new Set(report.metadata?.dnrRulePaths ?? []);
+
     const updatedFiles = report.files.map((f) => {
-      const nextIgnored = f.path !== "manifest.json" && matchesIgnoreGlobs(f.path, compiled);
+      const nextIgnored =
+        f.path !== "manifest.json" && matchesIgnoreGlobs(f.path, compiled);
       if (nextIgnored === f.isIgnoredByGlob) return f;
+
       const nextFile = {
         ...f,
         isIgnoredByGlob: nextIgnored,
@@ -417,7 +616,11 @@ export const useWorkbenchStore = create((set, get) => ({
     });
 
     const updatedReport = { ...report, files: updatedFiles };
-    const nextSelected = computeSelectionForRules(updatedReport, selectionRules, nextGlobs);
+    const nextSelected = computeSelectionForRules(
+      updatedReport,
+      selectionRules,
+      nextGlobs
+    );
 
     set({
       ignoreGlobs: nextGlobs,
@@ -431,7 +634,8 @@ export const useWorkbenchStore = create((set, get) => ({
     const { report, selectionRules, ignoreGlobs } = get();
     const nextRules = { ...selectionRules, ...patch };
     const parsedMax = Number(nextRules.maxKb);
-    nextRules.maxKb = Number.isFinite(parsedMax) && parsedMax >= 0 ? Math.trunc(parsedMax) : 0;
+    nextRules.maxKb =
+      Number.isFinite(parsedMax) && parsedMax >= 0 ? Math.trunc(parsedMax) : 0;
 
     storageSetJson(SELECTION_RULES_STORAGE_KEY, nextRules);
 
