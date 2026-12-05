@@ -1,68 +1,83 @@
 # CRX Security Workbench — Project State
 
-## Current Status
+## 1. Current Status
 - **Active Milestone:** v0.1 (Working End-to-End Prototype)
-- **Completed:** Batch 1 (Folder scaffold, `package.json`, dual-mode `vite.config.js`, `index.html`, `src/index.css`, `npm install`, local fixes, Git & state-tracking setup)
-- **Next Up:** Batch 2 (`src/engine/*` + `src/worker/*`)
-- **Remaining in v0.1:** Batch 2 (Engine + Worker), Batch 3 (Store + UI + `src/main.jsx` + `dev` & `file://` verification)
+- **Completed:**
+  - Architecture design & adversarial pre-build audit
+  - **Batch 1:** Project scaffold, `package.json`, dual-mode `vite.config.js`, `index.html`, `src/index.css`, `npm install`, Git init
+  - **Batch 2:** All 6 `src/engine/*` modules + 2 `src/worker/*` RPC files + local bug fixes
+- **Next Up:** **Batch 3** (`src/store/useWorkbenchStore.js`, `src/main.jsx`, `src/App.jsx`, `TopBar.jsx`, `PackageExplorer.jsx`, `CodeViewer.jsx`, `TriagePanel.jsx`, and `dev` + `build:pwa` + `file://` verification)
 
-## Environment & Locked Stack
-- **Machine / Shell:** Windows PowerShell (`C:\Users\potta.rahul\Desktop\crx-security-workbench`)
-- **Runtime:** Node `v26.14.0`, npm `11.21.3`
-- **Primary Target:** HTTPS Static PWA (`github.io` / `pages.dev`) via `npm run build:pwa`
-- **Backup Target:** Air-gapped single-file HTML (`file://`) via `npm run build:offline`
-- **Core Dependencies (Installed & Verified):**
-  - `react` ^19.3.1, `react-dom` ^19.3.1, `zustand` ^5.1.0, `lucide-react` ^1.88.0
-  - CodeMirror 6 (`codemirror`, `@codemirror/view`, `@codemirror/state`, `@codemirror/commands`, `@codemirror/language`, `@codemirror/search`, `@codemirror/theme-one-dark`, lang packages for JS/JSON/HTML/CSS)
-  - Analysis: `fflate` ^0.8.2, `acorn` ^8.15.0, `acorn-walk` ^8.3.4, `acorn-loose` ^8.4.0
-- **Dev Dependencies:** `vite` ^8.4.0, `@vitejs/plugin-react` ^6.3.0, `tailwindcss` ^4.3.5, `@tailwindcss/vite` ^4.3.5, `vite-plugin-pwa` ^2.0.0, `vite-plugin-singlefile` ^2.3.4
-- **Audit Note:** 4 moderate `npm audit` warnings come solely from build-time `glob`/`minimatch` inside `vite-plugin-pwa`. Safe to ignore; **never** run `npm audit fix --force` (downgrading `vite-plugin-pwa` breaks Vite 8).
+---
 
-## Locked Architecture Rules
-1. **100% Client-Side / Zero Exfiltration:** All `.crx`/`.zip` unpacking, AST parsing, and XML bundling run locally in browser RAM.
+## 2. Project Origin & Architecture Decisions
+- **Original Prototype (Discarded):** Hand-coded single-file `crx-reviewer.html` using CDN UMD scripts (`ace-builds`, `fflate`, `acorn`) over `file://`. Dropped because `file://` blocks ES modules and external workers, and manual DOM state doesn't scale.
+- **Final Architecture (Locked):** 100% client-side, zero-backend **Vite + React** workbench built from one codebase into two outputs:
+  1. **Primary Runtime — HTTPS Static PWA (`npm run build:pwa`):** Hosted on `github.io` / `pages.dev` (confirmed unblocked on target network). Caches offline via Workbox Service Worker.
+  2. **Air-Gapped Backup — Single-File Offline HTML (`npm run build:offline`):** Compiled via `vite-plugin-singlefile` into `dist-offline/index.html` so it opens directly over `file://` with zero CDNs.
+- **Key Adversarial Audit Decisions (Baked In Before Coding):**
+  - **Cut `comlink` & `vite-plugin-comlink`:** `vite-plugin-comlink` v3 dropped inline worker support, breaking `file://` builds. Replaced with a lightweight native Promise RPC client (`workerClient.js`).
+  - **Mode-Specific CSP:** `connect-src 'none'` breaks Workbox precaching in PWA mode, while `script-src 'self'` blocks inlined scripts in offline mode. Solved via `modeCspPlugin` injecting distinct policies per mode.
+  - **Opaque-Origin Hashing:** `crypto.subtle` is `undefined` inside `file://` workers; `crxUnpacker.js` uses `crypto.subtle` with a pure-JS SHA-256 fallback.
+  - **Strict-Only AST Transforms (v0.2+):** Never pass `acorn-loose` ASTs into `astring` or `eslint-scope` (incomplete/dummy nodes crash both).
+
+---
+
+## 3. Environment & Locked Stack
+- **Machine / Path:** Windows PowerShell — `C:\Users\potta.rahul\Desktop\crx-security-workbench`
+- **Runtime:** Node `v26.14.0`, npm `11.21.3` (requires Node >= 20.19.0 for Vite 8)
+- **Production Dependencies (`package.json`):**
+  - UI & State: `react` ^19.3.1, `react-dom` ^19.3.1, `zustand` ^5.1.0, `lucide-react` ^1.88.0
+  - Editor: `codemirror` ^6.0.2, `@codemirror/view` ^6.44.0, `@codemirror/state` ^6.7.6, `@codemirror/commands` ^6.11.2, `@codemirror/language` ^6.13.1, `@codemirror/search` ^6.7.3, `@codemirror/theme-one-dark` ^6.13.1 (`^6.1.3` in package.json), `@codemirror/lang-javascript` ^6.2.5, `@codemirror/lang-json` ^6.0.2, `@codemirror/lang-html` ^6.4.12, `@codemirror/lang-css` ^6.3.1
+  - Engine: `fflate` ^0.8.2, `acorn` ^8.15.0, `acorn-walk` ^8.3.4, `acorn-loose` ^8.4.0
+- **Dev Dependencies:**
+  - `vite` ^8.4.0, `@vitejs/plugin-react` ^6.3.0, `tailwindcss` ^4.3.5, `@tailwindcss/vite` ^4.3.5, `vite-plugin-pwa` ^2.0.0, `vite-plugin-singlefile` ^2.3.4
+- **Scripts:** `dev` (`vite`), `build:pwa` (`vite build --mode pwa`), `build:offline` (`vite build --mode offline`), `preview` (`vite preview --outDir dist`)
+
+---
+
+## 4. Locked Architecture & Guardrails
+1. **Zero Exfiltration:** All `.crx`/`.zip` unpacking, AST parsing, and XML bundling run exclusively in browser RAM. Never use `dangerouslySetInnerHTML`.
 2. **Mode-Isolated Dual Builds (`vite.config.js`):**
-   - `pwa` mode (`--mode pwa`): loads `VitePWA` (`injectRegister: "script"`), `worker.format: "es"`, outputs `dist/`, injects CSP with `script-src 'self'` and `connect-src 'self'`.
-   - `offline` mode (`--mode offline`): loads `viteSingleFile`, `worker.format: "iife"`, outputs `dist-offline/`, strips manifest link, injects CSP with auto-computed `script-src 'sha256-...'` and `connect-src 'none'`.
-3. **Worker Virtual Module (`virtual:analysis-worker`):** Resolves to `src/worker/analysisWorker.js?worker` in dev/pwa and `?worker&inline` in offline builds. No `comlink` or `vite-plugin-comlink` — use lightweight native Promise RPC in `workerClient.js` with a 1.5s handshake timeout and automatic main-thread chunked fallback if `file://` blocks Blob workers.
-4. **Offline Hashing:** Use `crypto.subtle.digest("SHA-256")` when available, with a zero-dependency pure-JS SHA-256 fallback for opaque `file://` contexts.
-5. **Offline CSP Script-Hashing Safety:** Never embed raw literal closing `</script>` strings inside JS code/regexes (split them like `"</scr" + "ipt>"`) so `modeCspPlugin`'s script regex never terminates early during `build:offline`.
-6. **AST Guardrails (v0.1 → v0.3):** Never pass `acorn-loose` ASTs into `astring` or `eslint-scope`; keep `src/engine/` 100% UI/DOM-free.
+   - `pwa` mode: `VitePWA` (`injectRegister: "script"`), `worker.format: "es"`, outputs `dist/`, CSP uses `script-src 'self'` and `connect-src 'self'`.
+   - `offline` mode: `viteSingleFile`, `worker.format: "iife"`, outputs `dist-offline/`, strips `<link rel="manifest">`, CSP uses auto-hashed `script-src 'sha256-...'` and `connect-src 'none'`.
+3. **Worker Virtual Module (`virtual:analysis-worker`):**
+   - Resolves to `/src/worker/analysisWorker.js?worker` (dev/pwa) and `/src/worker/analysisWorker.js?worker&inline` (offline).
+   - `workerClient.js` completes a 1.5s `PING`/`PONG` handshake **before** zero-copy `ArrayBuffer` transfer so the buffer never detaches if `file://` blocks Blob workers, automatically falling back to chunked main-thread execution (`yieldToMain: true`).
+4. **Offline CSP Script-Tag Safety:** Never write a raw literal closing script tag inside any JS string, regex, or comment (split it if needed) so `modeCspPlugin`'s script-hashing regex never terminates early during `build:offline`.
+5. **UI-Free Engine Layer:** `src/engine/` must have zero React or DOM imports so it runs identically in Workers, main-thread fallback, and Vitest (v0.3).
+6. **CodeMirror CSS Contract (`src/index.css`):** Pre-defined classes ready for Batch 3 (`CodeViewer.jsx`): `.cm-sink-line`, `.cm-critical-line`, `.cm-jump-line`, `.cm-sink-gutter`, `.cm-sink-dot`, `.cm-sink-dot-critical`.
 
-## Current File Tree
-- `.gitignore` — Ignores `node_modules/`, `dist/`, `dist-offline/`, `.vite/`, `*.log`.
-- `PROJECT_STATE.md` — Single source of truth for architecture, contracts, fixes, and changelog.
-- `package.json` — Scripts (`dev`, `build:pwa`, `build:offline`, `preview`) and locked dependencies.
+---
+
+## 5. Errors, Issues & Manual Fixes Log
+
+### Setup & Environment Issues Resolved
+- **PowerShell script restriction:** Enabled local npm scripts via `Set-ExecutionPolicy -ExecutionPolicy RemoteSigned -Scope CurrentUser`.
+- **`npm install` `ENOENT` on `package.json`:** Initial folder had only `src/` and a stray 101-byte `package-lock.json`; removed stray lockfile, created subfolders with PowerShell `New-Item`, saved Batch 1 files, and ran `npm install` cleanly (385 packages).
+- **`npm audit` 4 moderate warnings (`glob` / `minimatch`):** Build-time only inside `vite-plugin-pwa` -> `workbox-build` (`devDependencies`); never shipped to the browser. **DO NOT run `npm audit fix --force`** (downgrading `vite-plugin-pwa` to `1.1.0` breaks Vite 8).
+
+### Manual Code Fixes Applied (Do Not Revert)
+1. **`src/index.css`:** Fixed malformed `- {` selector (Markdown bullet typo) to `* {` so Tailwind CSS v4 parses cleanly.
+2. **`vite.config.js` (`modeCspPlugin`):** Changed `generateBundle(_outputOptions, bundle)` to `generateBundle: { order: "post", handler(_outputOptions, bundle) { ... } }` so SHA-256 script hashing runs *after* `vite-plugin-singlefile`'s post-order inlining hook.
+3. **`vite.config.js` (`analysisWorkerVirtualPlugin`):** Removed unused `path`/`fileURLToPath` imports and changed worker import path from `path.resolve(...)` to root-relative `"/src/worker/analysisWorker.js"` to avoid Windows `C:/` URL-scheme errors in Vite 8 / Rolldown.
+4. **`src/engine/astAnalyzer.js` (`window.postMessage` bug):** `normalizeApi()` strips `"window."` / `"self."` / `"globalThis."`, turning `window.postMessage()` into `"postMessage"`. Updated both `detectWrapperBody()` and Section D (`Window postMessage Bridge`) to match `api === "postMessage"` alongside `"window.postMessage"` and `".postMessage"`.
+
+---
+
+## 6. Current File Tree & Module Exports
+
+### Root & Styles (Batch 1)
+- `.gitignore` — Excludes `node_modules/`, `dist/`, `dist-offline/`, `.vite/`, `*.log`.
+- `PROJECT_STATE.md` — Single source of truth for project state, contracts, and fixes.
+- `package.json` — Dependencies and `dev` / `build:pwa` / `build:offline` / `preview` scripts.
 - `vite.config.js` — `virtual:analysis-worker`, mode-isolated PWA/SingleFile plugins, post-order CSP injector.
-- `index.html` — Dark shell with inline SVG data-URI favicon (CSP injected at build time).
-- `src/index.css` — Tailwind CSS v4 import, dark scrollbars, CodeMirror sink/critical/jump/gutter highlight classes.
-- `src/engine/`, `src/worker/`, `src/store/`, `src/components/` — Created and ready for Batches 2 & 3.
+- `index.html` — Dark root shell with inline SVG data-URI favicon (no static CSP tag; injected at build time).
+- `src/index.css` — Tailwind v4 import, dark scrollbars, CodeMirror highlight/gutter classes.
 
-## Manual Fixes Applied
-1. `src/index.css`: Fixed malformed `- {` selector to `* {`.
-2. `vite.config.js`: Changed `modeCspPlugin`'s `generateBundle` to `generateBundle: { order: "post", handler(...) }` so SHA-256 hashing runs *after* `vite-plugin-singlefile` inlines the JS bundle.
-
-## Data Contracts & Module Exports
-*(To be filled from Batch 2 & Batch 3 deltas)*
-- `AnalysisReport`: Pending Batch 2
-- `src/engine/*`: Pending Batch 2
-- `src/worker/workerClient.js`: Pending Batch 2
-- `src/store/useWorkbenchStore.js`: Pending Batch 3
-
-## Milestone Roadmap
-- **v0.1 (Active):** Working vertical slice — unpacker + pure-JS SHA-256 + binary/WASM inventory, manifest auditor + `__MSG_*__`, basic Acorn sink/bridge analyzer, 1-hop flows, Gemini XML export, 3-pane CM6 UI, verified in `dev` and `build:offline` on `file://`.
-- **v0.2:** `astNormalizer.js` (custom bottom-up transformer + `astring`), vendor/entropy triage, 3-tier size caps, MV3 DNR static ruleset auditor, global cross-file search, IOCs tab, canonical line orientation.
-- **v0.3:** `eslint-scope` + `eslint-visitor-keys`, multi-hop chains, dynamic `executeScript` propagation, Vitest security fixture suite.
-- **v1.0:** CM6 severity gutter icons/minimap/inline flow badges, Export Modal prompt presets, full PWA offline verification, GitHub Actions CI/CD.
-
-## Change Log
-- **2026-12-05 — v0.1 Batch 1:** Created project structure and Batch 1 files (`package.json`, `vite.config.js`, `index.html`, `src/index.css`), applied CSS and Vite post-order CSP hook fixes, ran `npm install` cleanly, initialized Git and `PROJECT_STATE.md`.
-
-
-## Batch 2 — Core Engine & Worker RPC Modules
-
-### New Files & Exported Signatures
+### Pure Analysis Engine & Worker RPC (Batch 2)
 - `src/engine/crxUnpacker.js`
-  - `UNPACK_LIMITS` (constant object: 10 MB header, 80 MB total unzipped, 5 MB single text, 10 MB binary magic cap, 10,000 entries)
+  - `UNPACK_LIMITS` (`10 MB` header, `80 MB` total unzipped, `5 MB` single text, `10 MB` binary magic cap, `10,000` entries)
   - `sha256Hex(bufferOrBytes: ArrayBuffer | Uint8Array): Promise<string>`
   - `unpackCrx(arrayBuffer: ArrayBuffer): Promise<{ format, sha256, packageBytes, entries }>`
 - `src/engine/manifestAuditor.js`
@@ -87,7 +102,12 @@
   - `analyzePackage(arrayBuffer: ArrayBuffer, options?: { fileName?, onProgress? }): Promise<{ report: AnalysisReport, runtime: "worker" | "main-thread-fallback" }>`
   - `terminateAnalysisWorker(): void`
 
-### AnalysisReport JSON Data Contract (schemaVersion `"0.1.0"`)
+### Store & UI (Pending Batch 3)
+- `src/store/useWorkbenchStore.js`, `src/main.jsx`, `src/App.jsx`, `src/components/TopBar.jsx`, `src/components/PackageExplorer.jsx`, `src/components/CodeViewer.jsx`, `src/components/TriagePanel.jsx`
+
+---
+
+## 7. Data Contracts (`AnalysisReport` — `schemaVersion: "0.1.0"`)
 - `schemaVersion`: `"0.1.0"`
 - `runtime`: `"worker" | "main-thread-fallback"`
 - `metadata`: `{ fileName, format, sha256, packageBytes, name, rawName, description, version, manifestVersion, defaultLocale, permissions[], optionalPermissions[], hostPermissions[], externallyConnectable, contentScriptMatches[], dnrRulePaths[] }`
@@ -100,13 +120,23 @@
 - `urls[]`: `{ url, file, line, context }`
 - `stats`: `{ totalEntries, textFiles, binaryFiles, wasmFiles, jsFilesParsed, looseFallbacks, skippedOversizedJs, durationMs }`
 
-### Edge-Case Rules Added in Batch 2
-- **Handshake-before-transfer:** `workerClient.js` completes a 1.5s `PING`/`PONG` handshake before transferring `ArrayBuffer` zero-copy so the buffer is never detached if `file://` blocks Blob workers.
-- **ZIP-bomb double verification:** Checks both declared `originalSize` in `fflate`'s filter and actual inflated `data.byteLength`, plus detects NUL bytes in misnamed text extensions and WASM magic header `00 61 73 6D`.
-- **Wildcard flow cap:** Prevents cartesian flow explosions by skipping wildcard-only `storage` links and capping `*` -> `*` edges to 8 per receiver across distinct contexts.
-- **Dynamic context propagation:** Propagates `chrome.scripting.executeScript`, `chrome.tabs.executeScript`, and `chrome.offscreen.createDocument` (including HTML script propagation for offscreen docs).
-- **2 MB auto-AST ceiling:** JS files > 2 MB are marked `skipped-size` with a `LOW` finding to prevent worker stalls in v0.1.
-- **Offline CSP script-tag safety:** Zero literal closing script tags appear anywhere in Batch 2 JS strings, regexes, or comments.
+### Engine Edge-Case Rules Active in v0.1
+- **ZIP-bomb double check:** Enforces byte ceilings on both declared `originalSize` and actual inflated `byteLength`; flags NUL bytes in misnamed text files and WASM magic header `00 61 73 6D`.
+- **Wildcard flow cap:** Skips wildcard-only `storage` edges and caps `*` -> `*` flows at 8 per receiver across distinct contexts.
+- **Dynamic context propagation:** Updates file contexts from `chrome.scripting.executeScript`, `chrome.tabs.executeScript`, and `chrome.offscreen.createDocument` (including HTML `<script src>` inside offscreen documents).
+- **2 MB auto-AST cap:** JS files over 2 MB are marked `skipped-size` with a `LOW` finding to prevent worker stalls.
 
-### Change Log
-- **Batch 2 (v0.1 Engine & Worker):** Implemented hardened CRX/ZIP unpacker with pure-JS SHA-256 fallback, manifest/locale auditor, Acorn AST analyzer, 1-hop cross-context flow linker, Gemini XML exporter, pipeline runner, and handshake-guarded Web Worker RPC client with main-thread fallback.
+---
+
+## 8. Milestone Roadmap
+- **v0.1 (Active — 2/3 batches done):** End-to-end vertical slice verified in `dev`, `build:pwa`, and `build:offline` on `file://`.
+- **v0.2:** `astNormalizer.js` (custom 50-line bottom-up transformer + `astring`, strict-only `<= 500 KB`), `vendorAndEntropy.js` + 3-tier size caps, MV3 `declarativeNetRequest` static JSON ruleset auditor, global cross-file search (regex/literal), canonical Normalized vs. Raw line orientation.
+- **v0.3:** `eslint-scope` + `eslint-visitor-keys` (`ranges: true`, `ecmaVersion: 2024`, strict-only + fallback), multi-hop flow chain stitching (`CS_MAIN -> CS_ISOLATED -> SW`), Vitest security fixture suite (`tests/engine.test.js`).
+- **v1.0:** CodeMirror gutter icons, minimap risk ticks, inline flow jump widgets, `ExportModal.jsx` with Gemini prompt prependers, full PWA offline verification, GitHub Actions CI/CD (Vitest + PWA deploy + offline `.html` release artifact).
+
+---
+
+## 9. Change Log
+- **2026-12-05 — Architecture & Audit:** Pivoted from hand-coded `file://` prototype to Vite PWA + offline single-file dual build; resolved 7 audit traps (worker RPC, dual CSP, opaque SHA-256, AST fallbacks, tiered caps, DNR/binary/search essentials).
+- **2026-12-05 — v0.1 Batch 1:** Created project structure and base files (`package.json`, `vite.config.js`, `index.html`, `src/index.css`); resolved PowerShell policy and `ENOENT` setup issues; fixed CSS universal selector and Vite post-order CSP hook; ran `npm install`; initialized Git and `PROJECT_STATE.md`.
+- **2026-12-05 — v0.1 Batch 2:** Implemented 6 pure engine modules and 2 Web Worker RPC files (`crxUnpacker`, `manifestAuditor`, `astAnalyzer`, `flowLinker`, `xmlExporter`, `runPipeline`, `analysisWorker`, `workerClient`); fixed normalized `postMessage` detection in `astAnalyzer.js` and Windows root-relative worker import in `vite.config.js`.
