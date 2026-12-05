@@ -1,5 +1,20 @@
-﻿node_modules/
+﻿# Dependencies & build outputs
+node_modules/
 dist/
 dist-offline/
 .vite/
 *.log
+
+# Offline release artifact if tested locally
+crx-workbench-offline.html
+
+# Prevent accidental commit of test extensions & exported review bundles
+*.crx
+*.zip
+*_gemini_bundle.txt
+
+# Environment & OS files
+.env
+.env.*
+.DS_Store
+Thumbs.db
