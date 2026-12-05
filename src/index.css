@@ -1,0 +1,108 @@
+@import "tailwindcss";
+
+:root {
+  color-scheme: dark;
+  --wb-bg: #0b1120;
+  --wb-panel: #0f172a;
+  --wb-surface: #1e293b;
+  --wb-border: #263248;
+  --wb-mono: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, "Liberation Mono", monospace;
+}
+
+html,
+body,
+#root {
+  height: 100%;
+  width: 100%;
+  margin: 0;
+  padding: 0;
+  background-color: var(--wb-bg);
+  color: #e2e8f0;
+}
+
+/* Compact dark scrollbars across explorer, code viewer, and triage panes */
+* {
+  scrollbar-width: thin;
+  scrollbar-color: #334155 #0b1120;
+}
+
+*::-webkit-scrollbar {
+  width: 8px;
+  height: 8px;
+}
+
+*::-webkit-scrollbar-track {
+  background: #0b1120;
+}
+
+*::-webkit-scrollbar-thumb {
+  background-color: #334155;
+  border-radius: 4px;
+  border: 2px solid #0b1120;
+}
+
+*::-webkit-scrollbar-thumb:hover {
+  background-color: #475569;
+}
+
+/* CodeMirror 6 layout & security highlight decorations */
+.cm-editor {
+  height: 100%;
+  width: 100%;
+  font-family: var(--wb-mono);
+  font-size: 13px;
+  background-color: #0b1120 !important;
+}
+
+.cm-editor.cm-focused {
+  outline: none;
+}
+
+.cm-scroller {
+  overflow: auto;
+  font-family: var(--wb-mono);
+}
+
+.cm-gutters {
+  background-color: #0f172a !important;
+  border-right: 1px solid var(--wb-border) !important;
+  color: #64748b !important;
+}
+
+/* Highlighted sensitive sink line */
+.cm-sink-line {
+  background-color: rgba(249, 115, 22, 0.14) !important;
+  box-shadow: inset 3px 0 0 #f97316;
+}
+
+/* Critical RHC/eval or high-severity finding line */
+.cm-critical-line {
+  background-color: rgba(239, 68, 68, 0.18) !important;
+  box-shadow: inset 3px 0 0 #ef4444;
+}
+
+/* Active click-to-jump target line */
+.cm-jump-line {
+  background-color: rgba(56, 189, 248, 0.25) !important;
+  box-shadow: inset 3px 0 0 #38bdf8;
+}
+
+/* Custom gutter dot for flagged sink lines */
+.cm-sink-gutter {
+  width: 12px;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+}
+
+.cm-sink-dot {
+  width: 7px;
+  height: 7px;
+  border-radius: 9999px;
+  background-color: #f97316;
+  display: inline-block;
+}
+
+.cm-sink-dot-critical {
+  background-color: #ef4444;
+}
