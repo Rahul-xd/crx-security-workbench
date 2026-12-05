@@ -1,13 +1,9 @@
 import crypto from "node:crypto";
-import path from "node:path";
-import { fileURLToPath } from "node:url";
 import { defineConfig } from "vite";
 import react from "@vitejs/plugin-react";
 import tailwindcss from "@tailwindcss/vite";
 import { VitePWA } from "vite-plugin-pwa";
 import { viteSingleFile } from "vite-plugin-singlefile";
-
-const __dirname = path.dirname(fileURLToPath(import.meta.url));
 
 /**
  * Exposes `virtual:analysis-worker` so workerClient.js uses:
@@ -17,9 +13,6 @@ const __dirname = path.dirname(fileURLToPath(import.meta.url));
 function analysisWorkerVirtualPlugin(isOffline) {
   const virtualId = "virtual:analysis-worker";
   const resolvedId = `\0${virtualId}`;
-  const workerPath = path
-    .resolve(__dirname, "src/worker/analysisWorker.js")
-    .replace(/\\/g, "/");
 
   return {
     name: "crx-analysis-worker-virtual",
@@ -30,7 +23,7 @@ function analysisWorkerVirtualPlugin(isOffline) {
     load(id) {
       if (id === resolvedId) {
         const query = isOffline ? "?worker&inline" : "?worker";
-        return `export { default } from "${workerPath}${query}";`;
+        return `export { default } from "/src/worker/analysisWorker.js${query}";`;
       }
       return null;
     },
