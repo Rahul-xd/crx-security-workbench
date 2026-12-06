@@ -1,4 +1,9 @@
 import { zipSync, strToU8 } from "fflate";
+import {
+  classifyUrl,
+  isXmlNamespaceBoilerplate,
+  URL_CATEGORY_PRIORITY,
+} from "./urlClassifier.js";
 
 const CONTEXT_PRIORITY = {
   SW: 0,
@@ -23,7 +28,6 @@ const CHARS_PER_TOKEN = 4;
 const MEDIA_BASE64_DATA_URI_RE =
   /data:((?:image|font|audio|video)\/[a-z0-9.+-]+|application\/(?:font-[a-z0-9.+-]+|x-font-[a-z0-9.+-]+|vnd\.ms-fontobject))(?:;[a-z0-9.+-]+=[^;,\s"'`)]+)*;base64,([A-Za-z0-9+/=]{200,})/gi;
 
-// Clean boundary heuristics for single-file splitting (within the last 15% of a chunk budget)
 const BOUNDARY_BEFORE_RE =
   /^\s*(?:(?:export\s+(?:default\s+)?)?(?:async\s+)?function\b|(?:export\s+(?:default\s+)?)?class\b|export\s+(?:const|let|var)\b|module\.exports\b|\/\/|\/\*)/;
 const BOUNDARY_AFTER_RE = /^\s*(?:$|\}[;,]?\s*$)/;
@@ -103,11 +107,6 @@ function wrapCdata(content) {
   return `<![CDATA[\n${safeContent}\n]]>`;
 }
 
-/**
- * Strips large (>= 200 base64 chars) media-only data URIs (image, font, audio, video)
- * to save LLM tokens while strictly preserving executable/binary smuggling MIME types.
- * Never alters line counts so 1:1 canonical line numbers stay exact.
- */
 export function stripMediaBase64(text) {
   if (!text || typeof text !== "string" || !text.includes("base64,")) {
     return { text: String(text ?? ""), strippedCount: 0, savedChars: 0 };
@@ -128,18 +127,11 @@ export function stripMediaBase64(text) {
   return { text: cleaned, strippedCount, savedChars };
 }
 
-/**
- * Rough token estimate (~4 characters per token) for LLM context budgeting.
- */
 export function estimateTokens(text) {
   if (!text) return 0;
   return Math.ceil(String(text).length / CHARS_PER_TOKEN);
 }
 
-/**
- * Fast O(N) token estimate for currently checked text files plus XML preamble overhead.
- * Intentionally avoids running regex/XML serialization during checkbox clicks.
- */
 export function estimateSelectedTokens(report, selectedPaths) {
   if (!report || !Array.isArray(report.files)) {
     return { selectedCount: 0, totalChars: 0, approxTokens: 0 };
@@ -153,7 +145,6 @@ export function estimateSelectedTokens(report, selectedPaths) {
     if (file.isBinary || !pathSet.has(file.path)) continue;
     selectedCount += 1;
     const len = (file.content ?? "").length;
-    // Account for line-number prefixes (~6% overhead) and XML tags
     totalChars += Math.round(len * 1.06) + 140;
   }
 
@@ -239,8 +230,44 @@ function buildFileFlags(file, dnrRuleSet) {
   return flags.join(",");
 }
 
+function classifyAndFilterUrlsForXml(urlItems, source, classifyOptions) {
+  const kept = [];
+  let omittedBoilerplate = 0;
+
+  for (const item of urlItems ?? []) {
+    const classified = classifyUrl(item.url, classifyOptions);
+    if (isXmlNamespaceBoilerplate(classified)) {
+      omittedBoilerplate += 1;
+      continue;
+    }
+    kept.push({
+      ...item,
+      source,
+      classification: classified,
+    });
+  }
+
+  kept.sort((a, b) => {
+    const pDiff =
+      (URL_CATEGORY_PRIORITY[a.classification.category] ?? 9) -
+      (URL_CATEGORY_PRIORITY[b.classification.category] ?? 9);
+    if (pDiff !== 0) return pDiff;
+    if (a.classification.isWatchlist !== b.classification.isWatchlist) {
+      return a.classification.isWatchlist ? -1 : 1;
+    }
+    return (a.url || "").localeCompare(b.url || "");
+  });
+
+  return { kept, omittedBoilerplate };
+}
+
 function buildPreambleXml(report, selectedSet, dnrRuleSet, options = {}) {
-  const { maxJsUrls = 250, maxCssUrls = 150 } = options;
+  const {
+    maxJsUrls = 250,
+    maxCssUrls = 150,
+    watchlist = [],
+    whitelist = [],
+  } = options;
   const meta = report.metadata ?? {};
   const files = report.files ?? [];
   const flows = report.flows ?? [];
@@ -371,21 +398,32 @@ function buildPreambleXml(report, selectedSet, dnrRuleSet, options = {}) {
   }
   out.push(`  </binary_assets>`);
 
-  // 7. Extracted URLs (JS + CSS-sourced)
-  const cappedJsUrls = urls.slice(0, maxJsUrls);
-  const cappedCssUrls = cssUrls.slice(0, maxCssUrls);
+  // 7. Classified, Threat-First Extracted URLs (XML-namespace boilerplate excluded)
+  const classifyOpts = { watchlist, whitelist };
+  const jsClassified = classifyAndFilterUrlsForXml(urls, "code", classifyOpts);
+  const cssClassified = classifyAndFilterUrlsForXml(cssUrls, "css", classifyOpts);
+  const cappedJsUrls = jsClassified.kept.slice(0, maxJsUrls);
+  const cappedCssUrls = cssClassified.kept.slice(0, maxCssUrls);
+  const omittedTotal = jsClassified.omittedBoilerplate + cssClassified.omittedBoilerplate;
+
   out.push(
-    `  <extracted_urls count="${urls.length}" included="${cappedJsUrls.length}" css_count="${cssUrls.length}" css_included="${cappedCssUrls.length}">`
+    `  <extracted_urls count="${jsClassified.kept.length}" included="${cappedJsUrls.length}" css_count="${cssClassified.kept.length}" css_included="${cappedCssUrls.length}" omitted_boilerplate="${omittedTotal}">`
   );
-  for (const u of cappedJsUrls) {
-    out.push(
-      `    <url source="code" file="${escapeXml(u.file)}" line="${u.line}" context="${escapeXml(u.context)}">${escapeXml(u.url)}</url>`
-    );
-  }
-  for (const u of cappedCssUrls) {
-    out.push(
-      `    <url source="css" file="${escapeXml(u.file)}" line="${u.line}" context="${escapeXml(u.context)}">${escapeXml(u.url)}</url>`
-    );
+
+  for (const u of [...cappedJsUrls, ...cappedCssUrls]) {
+    const cls = u.classification;
+    const attrs = [
+      `source="${u.source}"`,
+      `category="${escapeXml(cls.category)}"`,
+      `label="${escapeXml(cls.label)}"`,
+      `file="${escapeXml(u.file)}"`,
+      `line="${u.line}"`,
+      `context="${escapeXml(u.context)}"`,
+    ];
+    if (cls.category !== "other") {
+      attrs.push(`reason="${escapeXml(cls.reason)}"`);
+    }
+    out.push(`    <url ${attrs.join(" ")}>${escapeXml(u.url)}</url>`);
   }
   out.push(`  </extracted_urls>`);
 
@@ -424,11 +462,6 @@ function formatNumberedLines(rawText) {
   return numbered;
 }
 
-/**
- * Slices a single file's numbered lines into budget-bounded segments.
- * Prefers function/class/export/comment/blank/closing-brace boundaries within the last 15%
- * of each budget, and safely sub-slices ultra-long single minified lines.
- */
 function splitFileIntoSegments(numberedLines, firstChunkBudget, fullChunkBudget) {
   if (numberedLines.length === 0) {
     return [{ startLine: 0, endLine: 0, body: "" }];
@@ -442,7 +475,6 @@ function splitFileIntoSegments(numberedLines, firstChunkBudget, fullChunkBudget)
   while (idx < numberedLines.length) {
     const firstLine = numberedLines[idx];
 
-    // Guard: handle an ultra-long single line (e.g. raw minified blob) that alone exceeds budget
     if (firstLine.text.length > currentBudget) {
       const sliceLimit = Math.max(2000, currentBudget - 120);
       const rawLine = firstLine.rawLine;
@@ -476,7 +508,6 @@ function splitFileIntoSegments(numberedLines, firstChunkBudget, fullChunkBudget)
         break;
       }
 
-      // Check clean boundary BEFORE starting a new declaration/comment when >= 85% full
       if (
         endIdx > startIdx &&
         accChars >= minBoundaryChars &&
@@ -487,7 +518,6 @@ function splitFileIntoSegments(numberedLines, firstChunkBudget, fullChunkBudget)
 
       accChars += nextLen;
 
-      // Check clean boundary AFTER a blank or closing-brace line when >= 85% full
       if (accChars >= minBoundaryChars && BOUNDARY_AFTER_RE.test(item.rawLine)) {
         bestBoundaryEndIdx = endIdx;
       }
@@ -554,12 +584,8 @@ function buildPartHeaderText(presetId, partIndex, totalParts) {
 
 /**
  * Priority-ordered, token-bounded, boundary-aware chunked Gemini XML exporter.
- * Options:
- * - selectedPaths: Set<string> | string[] | null (null = all non-binary files)
- * - maxTokensPerChunk: number (default 120000; 0 = single combined file)
- * - stripMediaB64: boolean (default true — media MIME allowlist only)
- * - useCanonicalContent: boolean (default true — uses formatted/deobfuscated canonical lines)
- * - promptPreset: "none" | "mv3_policy" | "malware_exfil" | "permission_review"
+ * Accepts optional `watchlist` / `whitelist` arrays to classify and prioritize `<extracted_urls>`
+ * while omitting XML-namespace boilerplate.
  */
 export function exportChunkedGeminiXml(report, options = {}) {
   const {
@@ -568,6 +594,8 @@ export function exportChunkedGeminiXml(report, options = {}) {
     stripMediaB64 = true,
     useCanonicalContent = true,
     promptPreset = "none",
+    watchlist = [],
+    whitelist = [],
   } = options;
 
   const allFiles = report?.files ?? [];
@@ -585,7 +613,8 @@ export function exportChunkedGeminiXml(report, options = {}) {
     dnrRuleSet
   );
 
-  const singleFileMode = !Number.isFinite(Number(maxTokensPerChunk)) || Number(maxTokensPerChunk) <= 0;
+  const singleFileMode =
+    !Number.isFinite(Number(maxTokensPerChunk)) || Number(maxTokensPerChunk) <= 0;
   const effectiveMaxTokens = singleFileMode
     ? Infinity
     : Math.max(MIN_CHUNK_TOKENS, Math.trunc(Number(maxTokensPerChunk)));
@@ -596,10 +625,12 @@ export function exportChunkedGeminiXml(report, options = {}) {
   const xmlEnvelopeReserve = 420;
   const fileTagReserve = 280;
 
-  const preambleXml = buildPreambleXml(report, selectedSet, dnrRuleSet);
+  const preambleXml = buildPreambleXml(report, selectedSet, dnrRuleSet, {
+    watchlist,
+    whitelist,
+  });
   let strippedB64Count = 0;
 
-  // Draft chunks: each chunk holds `{ hasPreamble, fileBlocks: string[], filePaths: Set<string>, usedChars: number }`
   const draftChunks = [
     {
       hasPreamble: true,
@@ -659,7 +690,6 @@ export function exportChunkedGeminiXml(report, options = {}) {
 
     let currentChunk = draftChunks[draftChunks.length - 1];
 
-    // Case A: Single-file mode OR entire file fits cleanly in the current chunk
     if (singleFileMode || currentChunk.usedChars + wholeFileXml.length + 2 <= maxChunkChars) {
       currentChunk.fileBlocks.push(wholeFileXml);
       currentChunk.filePaths.add(file.path);
@@ -667,7 +697,6 @@ export function exportChunkedGeminiXml(report, options = {}) {
       continue;
     }
 
-    // Case B: Entire file fits cleanly in a fresh chunk -> flush current chunk instead of splitting
     if (wholeFileXml.length <= fullFileBodyBudget + fileTagReserve) {
       currentChunk = pushFreshChunk();
       currentChunk.fileBlocks.push(wholeFileXml);
@@ -676,7 +705,6 @@ export function exportChunkedGeminiXml(report, options = {}) {
       continue;
     }
 
-    // Case C: Single file exceeds a full chunk budget -> split across clean line boundaries
     const remainingInCurrent = maxChunkChars - currentChunk.usedChars - fileTagReserve;
     const minUsefulRemainder = Math.max(8000, Math.floor(maxChunkChars * 0.25));
 
@@ -725,7 +753,7 @@ export function exportChunkedGeminiXml(report, options = {}) {
 
   const totalParts = draftChunks.length;
   const baseFileName = buildBaseFileName(report);
-  const schemaVersion = escapeXml(report?.schemaVersion ?? "0.2.0");
+  const schemaVersion = escapeXml(report?.schemaVersion ?? "0.3.0");
   const padWidth = Math.max(2, String(totalParts).length);
 
   const parts = [];
@@ -782,9 +810,6 @@ export function exportChunkedGeminiXml(report, options = {}) {
   };
 }
 
-/**
- * Backwards-compatible single-string Gemini XML exporter.
- */
 export function exportGeminiXml(report, options = {}) {
   const bundle = exportChunkedGeminiXml(report, {
     selectedPaths: options.selectedPaths ?? null,
@@ -792,14 +817,12 @@ export function exportGeminiXml(report, options = {}) {
     stripMediaB64: options.stripMediaB64 ?? false,
     useCanonicalContent: options.useCanonicalContent ?? true,
     promptPreset: options.promptPreset ?? "none",
+    watchlist: options.watchlist ?? [],
+    whitelist: options.whitelist ?? [],
   });
   return bundle.parts[0]?.content ?? "";
 }
 
-/**
- * Packages all exported bundle parts into a single compressed ZIP Uint8Array using fflate.
- * Uses compression level 1 for fast Chromebook bundling (~15 ms) without blocking the UI.
- */
 export function buildExportZipBytes(parts) {
   if (!Array.isArray(parts) || parts.length === 0) {
     throw new Error("No export parts available to package into a ZIP archive.");

@@ -1,6 +1,5 @@
 import { useEffect, useRef, useState } from "react";
 import {
-  Shield,
   Upload,
   FolderOpen,
   ChevronDown,
@@ -51,6 +50,32 @@ function getTokenPillClasses(approxTokens, selectedCount) {
     return "rounded-md border border-amber-700/80 bg-amber-950/60 px-2.5 py-1 font-mono text-[11px] text-amber-200";
   }
   return "rounded-md border border-red-800/80 bg-red-950/70 px-2.5 py-1 font-mono text-[11px] text-red-200";
+}
+
+function CharlotteLogoMark() {
+  return (
+    <svg
+      viewBox="0 0 64 64"
+      className="h-5 w-5 shrink-0"
+      aria-hidden="true"
+    >
+      <path
+        d="M32 6L54 15V32.5C54 46 44.2 55 32 58.5C19.8 55 10 46 10 32.5V15L32 6Z"
+        fill="#0284c7"
+        fillOpacity="0.22"
+        stroke="#38bdf8"
+        strokeWidth="4"
+        strokeLinejoin="round"
+      />
+      <path
+        d="M41.2 24C39 21 35.8 19.4 32 19.4C25 19.4 20 24.7 20 32C20 39.3 25 44.6 32 44.6C35.9 44.6 39.1 42.9 41.3 39.9"
+        fill="none"
+        stroke="#f8fafc"
+        strokeWidth="5"
+        strokeLinecap="round"
+      />
+    </svg>
+  );
 }
 
 export default function TopBar({ onOpenArchivePicker, onOpenFolderPicker }) {
@@ -129,13 +154,16 @@ export default function TopBar({ onOpenArchivePicker, onOpenFolderPicker }) {
   return (
     <>
       <header className="flex shrink-0 flex-wrap items-center gap-2 border-b border-slate-800 bg-slate-900 px-3 py-2">
-        <div className="mr-1 flex items-center gap-2">
-          <Shield className="h-4 w-4 text-sky-400" />
+        <div
+          className="mr-1 flex items-center gap-2 select-none"
+          title="Charlotte — CRX Security Workbench"
+        >
+          <CharlotteLogoMark />
           <span className="text-sm font-bold tracking-tight text-slate-100">
-            CRX Workbench
+            Charlotte
           </span>
           <span className="rounded bg-slate-800 px-1.5 py-0.5 font-mono text-[10px] text-slate-400">
-            v0.2.0
+            v0.3.0
           </span>
         </div>
 

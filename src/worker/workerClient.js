@@ -92,6 +92,7 @@ function attachWorkerListeners(worker) {
         urls: msg.urls,
         cssUrls: msg.cssUrls,
         manifestEntrypoints: msg.manifestEntrypoints,
+        permissionUsage: msg.permissionUsage,
         stats: msg.stats,
         warning: msg.warning ?? null,
       });

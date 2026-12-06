@@ -78,6 +78,13 @@ function formatSizeShort(bytes) {
   return `${(bytes / 1024).toFixed(1)} KB`;
 }
 
+function formatLargeSizeBadge(bytes) {
+  if (bytes >= 1024 * 1024) {
+    return `${(bytes / (1024 * 1024)).toFixed(1)} MB`;
+  }
+  return `${Math.round(bytes / 1024)} KB`;
+}
+
 function splitPathParts(path) {
   const idx = path.lastIndexOf("/");
   if (idx === -1) return { dir: "", name: path };
@@ -201,6 +208,19 @@ function FileRow({
           <span className="ml-1 font-mono text-[10px] text-slate-500">{subPath}</span>
         )}
       </div>
+
+      {file.bytes >= 50 * 1024 && (
+        <span
+          title={`File size: ${formatSizeShort(file.bytes)}`}
+          className={
+            file.bytes >= 250 * 1024
+              ? "shrink-0 rounded border border-amber-800/70 bg-amber-950/50 px-1 py-0.5 font-mono text-[9px] font-semibold text-amber-300"
+              : "shrink-0 font-mono text-[9px] text-slate-500"
+          }
+        >
+          {formatLargeSizeBadge(file.bytes)}
+        </span>
+      )}
 
       {file.hasTrojanApi && (
         <span

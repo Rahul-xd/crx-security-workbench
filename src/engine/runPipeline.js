@@ -20,6 +20,7 @@ import {
 } from "./astNormalizer.js";
 import { analyzeJavaScriptFile, extractUrlsFromCss } from "./astAnalyzer.js";
 import { linkCrossContextFlows } from "./flowLinker.js";
+import { computePermissionUsageCounts } from "./permissionApiMap.js";
 
 export const FORMAT_TIER_LIMITS = {
   TIER_1A_MAX_BYTES: 350 * 1024,             // <= 350 KB: full AST deobfuscate + astring
@@ -252,8 +253,8 @@ function sortAndIdFindings(findings) {
 }
 
 /**
- * Pure, UI-free v0.2 analysis pipeline with MV3 DNR auditing and 4-tier JS formatting budgets.
- * Accepts either an archive ArrayBuffer (.crx/.zip) or `{ kind: "folder", folderName, entries }`.
+ * Pure, UI-free v0.3 analysis pipeline with MV3 DNR auditing, permission usage counts,
+ * and 4-tier JS formatting/normalization budgets.
  */
 export async function runPipeline(input, options = {}) {
   const {
@@ -343,7 +344,6 @@ export async function runPipeline(input, options = {}) {
     manifestFormattedText
   );
 
-  // Pre-format & audit MV3 declarativeNetRequest static JSON rulesets before files[] creation
   const {
     findings: dnrFindings,
     formattedPaths: dnrFormattedPaths,
@@ -466,10 +466,9 @@ export async function runPipeline(input, options = {}) {
 
   for (let i = 0; i < jsFiles.length; i++) {
     const file = jsFiles[i];
-    const pct = 32 + Math.round(((i + 1) / Math.max(jsFiles.length, 1)) * 56);
+    const pct = 32 + Math.round(((i + 1) / Math.max(jsFiles.length, 1)) * 54);
     reportProgress(onProgress, "analyze", pct, `Analyzing ${file.path}...`);
 
-    // Tier 3: Vendor / Locale / Meta / Custom-Glob JS
     if (file.isVendor || file.isLocale || file.isMeta || file.isIgnoredByGlob) {
       file.formatTier = "3";
       file.parseMode = file.isVendor ? "skipped-vendor" : "skipped-noise";
@@ -477,7 +476,6 @@ export async function runPipeline(input, options = {}) {
       continue;
     }
 
-    // Tier 3: Oversized JS (> 2.5 MB or uninflated > 5 MB)
     if (file.bytes > FORMAT_TIER_LIMITS.TIER_2_MAX_BYTES || file.skippedReason) {
       file.formatTier = "3";
       file.parseMode = "skipped-size";
@@ -495,7 +493,6 @@ export async function runPipeline(input, options = {}) {
 
     const rawSource = file.content ?? "";
 
-    // Tier 1A: <= 350 KB custom JS within 1.5 MB cumulative package budget
     if (
       file.bytes <= FORMAT_TIER_LIMITS.TIER_1A_MAX_BYTES &&
       tier1ACumulativeBytes + file.bytes <= FORMAT_TIER_LIMITS.TIER_1A_CUMULATIVE_CAP
@@ -517,13 +514,10 @@ export async function runPipeline(input, options = {}) {
         file.normalizationMode = "light-format";
         file.deobfuscationStats = null;
       } else {
-        // Keep clean, already-formatted non-obfuscated source intact with original comments
         file.normalizationMode = "none";
         file.deobfuscationStats = null;
       }
-    }
-    // Tier 1B: 350 KB - 1.2 MB (or Tier 1A cumulative overflow) -> fast O(N) lightFormatJs if minified
-    else if (file.bytes <= FORMAT_TIER_LIMITS.TIER_1B_MAX_BYTES) {
+    } else if (file.bytes <= FORMAT_TIER_LIMITS.TIER_1B_MAX_BYTES) {
       file.formatTier = "1B";
       if (file.isMinified) {
         file.rawContent = rawSource;
@@ -532,9 +526,7 @@ export async function runPipeline(input, options = {}) {
       } else {
         file.normalizationMode = "none";
       }
-    }
-    // Tier 2: 1.2 MB - 2.5 MB -> single-pass raw AST scan, on-demand format button in UI
-    else {
+    } else {
       file.formatTier = "2";
       file.normalizationMode = "none";
     }
@@ -553,7 +545,6 @@ export async function runPipeline(input, options = {}) {
     }
   }
 
-  // Apply dynamically discovered contexts (executeScript & offscreen.createDocument)
   applyDynamicContextsToFiles(allDynamicContexts, fileByPath);
 
   const primaryContextByPath = new Map(
@@ -580,7 +571,14 @@ export async function runPipeline(input, options = {}) {
     fileByPath
   );
 
-  reportProgress(onProgress, "link", 92, "Linking cross-context flows and ranking risks...");
+  reportProgress(onProgress, "permissions", 89, "Mapping declared manifest permissions to core JS API usage...");
+  const allDeclaredPerms = [
+    ...(manifestSummary.permissions ?? []),
+    ...(manifestSummary.optionalPermissions ?? []),
+  ];
+  const permissionUsage = computePermissionUsageCounts(allDeclaredPerms, files, dnrSummary);
+
+  reportProgress(onProgress, "link", 93, "Linking cross-context flows and ranking risks...");
   const flows = linkCrossContextFlows(endpoints);
   const normalizedFindings = sortAndIdFindings(findings);
   const durationMs = Math.round(performance.now() - start);
@@ -589,7 +587,7 @@ export async function runPipeline(input, options = {}) {
   reportProgress(onProgress, "done", 100, "Analysis complete.");
 
   return {
-    schemaVersion: "0.2.0",
+    schemaVersion: "0.3.0",
     runtime: yieldToMain ? "main-thread-fallback" : "worker",
     metadata: {
       fileName: resolvedFileName,
@@ -601,6 +599,7 @@ export async function runPipeline(input, options = {}) {
       ...manifestSummary,
       manifestEntrypoints,
       dnrSummary,
+      permissionUsage,
     },
     manifest,
     files,
@@ -702,10 +701,19 @@ export function normalizeAndRescanFile(fileObj, mode = "auto") {
     if (wantDeepAst) {
       const norm = normalizeJavaScriptTier1A(source);
       if (norm.ok && norm.content !== null) {
-        fileObj.rawContent = source;
-        fileObj.content = norm.content;
-        fileObj.normalizationMode = "ast-astring";
-        fileObj.deobfuscationStats = norm.stats;
+        const transformCount = countDeobfTransforms(norm.stats);
+        if (transformCount === 0 && !fileObj.isMinified && fileObj.normalizationMode === "none") {
+          fileObj.deobfuscationStats = norm.stats;
+          warning = "AST deobfuscation checked file: 0 obfuscated expressions found (original formatting kept).";
+        } else {
+          fileObj.rawContent = source;
+          fileObj.content = norm.content;
+          fileObj.normalizationMode = "ast-astring";
+          fileObj.deobfuscationStats = norm.stats;
+          if (transformCount === 0) {
+            warning = "Formatted via AST (0 obfuscated expressions found).";
+          }
+        }
       } else {
         fileObj.rawContent = source;
         fileObj.content = lightFormatJs(source);
@@ -834,8 +842,8 @@ export function forceScanFile(fileObj, options = {}) {
 }
 
 /**
- * Recomputes package-wide flows, findings, urls, cssUrls, manifestEntrypoints, and stats
- * directly from the stateful cache after a single-file normalize or force-scan mutation.
+ * Recomputes package-wide flows, findings, urls, cssUrls, permissionUsage,
+ * manifestEntrypoints, and stats directly from the stateful cache.
  */
 export function rebuildDerivedPackageData(cache) {
   const files = cache.fileOrder
@@ -894,10 +902,22 @@ export function rebuildDerivedPackageData(cache) {
     cache.metadata?.manifestEntrypoints,
     cache.filesByPath
   );
+
+  const allDeclaredPerms = [
+    ...(cache.metadata?.permissions ?? []),
+    ...(cache.metadata?.optionalPermissions ?? []),
+  ];
+  const permissionUsage = computePermissionUsageCounts(
+    allDeclaredPerms,
+    files,
+    cache.metadata?.dnrSummary ?? null
+  );
+
   if (cache.metadata) {
     cache.metadata = {
       ...cache.metadata,
       manifestEntrypoints,
+      permissionUsage,
     };
   }
 
@@ -916,6 +936,7 @@ export function rebuildDerivedPackageData(cache) {
     urls,
     cssUrls,
     manifestEntrypoints,
+    permissionUsage,
     stats,
   };
 }

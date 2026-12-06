@@ -53,10 +53,10 @@ const PRIVILEGED_SINKS = [
 
 const DOM_SINK_PROPS = new Set(["innerHTML", "outerHTML", "insertAdjacentHTML"]);
 const EXTENSION_ID_RE = /^[a-p]{32}$/;
-const URL_LITERAL_RE = /^(https?|wss?):\/\/[^\s"'<>]{4,}/i;
-const CSS_URL_RE = /url\(\s*["']?((?:https?|wss?):\/\/[^"')]+)["']?\s*\)|@import\s+["']((?:https?|wss?):\/\/[^"']+)["']/gi;
-const NOISE_URL_RE =
-  /^https?:\/\/(www\.w3\.org|schemas\.|localhost|127\.0\.0\.1|example\.com|reactjs\.org|fb\.me|mozilla\.org\/MPL|opensource\.org)/i;
+const URL_LITERAL_RE = /^(https?|wss?):\/\/[^\s"'<>]{3,}/i;
+const URL_EMBEDDED_RE = /(?:https?|wss?):\/\/[^\s"'`<>)}\]]{4,}/gi;
+const CSS_URL_RE =
+  /url\(\s*["']?((?:https?|wss?):\/\/[^"')]+)["']?\s*\)|@import\s+["']((?:https?|wss?):\/\/[^"']+)["']/gi;
 
 // Known non-window postMessage receivers (MessageChannel ports, Web Workers, BroadcastChannel)
 const NON_WINDOW_POSTMESSAGE_RE =
@@ -156,11 +156,6 @@ function normalizeApi(path) {
     .replace(/^browser\./, "chrome.");
 }
 
-/**
- * Checks whether the 2nd argument of `<x>.postMessage(msg, arg2)` looks like a
- * Window `targetOrigin` (string, template literal, or `*.origin`) rather than a
- * MessagePort transfer list (`[port]` or `{ transfer: [...] }`).
- */
 function isLikelyTargetOriginArg(argNode, aliases) {
   if (!argNode) return false;
   if (argNode.type === "ArrayExpression" || argNode.type === "ObjectExpression") {
@@ -191,10 +186,6 @@ function isLikelyTargetOriginArg(argNode, aliases) {
   return false;
 }
 
-/**
- * Distinguishes true Window cross-context `postMessage` calls from MessageChannel
- * `port1/port2.postMessage`, Web Worker `worker.postMessage`, and runtime `port.postMessage`.
- */
 function isWindowPostMessageCall(callNode, rawCallee, api, aliases) {
   if (api !== "postMessage" && !api.endsWith(".postMessage")) {
     return false;
@@ -205,7 +196,6 @@ function isWindowPostMessageCall(callNode, rawCallee, api, aliases) {
   if (EXPLICIT_WINDOW_POSTMESSAGE_RE.test(rawCallee) || EXPLICIT_WINDOW_POSTMESSAGE_RE.test(api)) {
     return true;
   }
-  // For ambiguous minified receivers like `n.postMessage(...)`, require a targetOrigin-shaped 2nd argument
   if ((callNode.arguments?.length ?? 0) >= 2) {
     return isLikelyTargetOriginArg(callNode.arguments[1], aliases);
   }
@@ -263,6 +253,49 @@ function extractStorageKeys(argNode) {
   return ["*"];
 }
 
+/**
+ * Extracts static-quasi URLs from ES6 TemplateLiterals such as
+ * `https://api.example.com/v1/users/${id}` -> "https://api.example.com/v1/users/${...}"
+ * as well as any complete URLs embedded inside individual template quasis.
+ */
+function extractUrlsFromTemplateLiteral(node) {
+  const quasis = node?.quasis ?? [];
+  if (quasis.length === 0) return [];
+
+  const found = [];
+  const firstRaw = String(quasis[0]?.value?.cooked ?? quasis[0]?.value?.raw ?? "").trim();
+
+  if (/^(https?|wss?):\/\//i.test(firstRaw)) {
+    const assembledParts = [];
+    for (let i = 0; i < quasis.length; i++) {
+      const part = String(quasis[i]?.value?.cooked ?? quasis[i]?.value?.raw ?? "");
+      assembledParts.push(part);
+      if (i < quasis.length - 1) {
+        assembledParts.push("${...}");
+      }
+    }
+    const candidate = assembledParts.join("").trim();
+    // Stop at first whitespace so multiline HTML templates don't get captured as one URL
+    const token = candidate.split(/\s+/)[0];
+    if (token && URL_LITERAL_RE.test(token)) {
+      found.push(token);
+      return found;
+    }
+  }
+
+  for (let i = 0; i < quasis.length; i++) {
+    const part = String(quasis[i]?.value?.cooked ?? quasis[i]?.value?.raw ?? "");
+    if (!part.includes("://")) continue;
+    URL_EMBEDDED_RE.lastIndex = 0;
+    let m;
+    while ((m = URL_EMBEDDED_RE.exec(part)) !== null) {
+      found.push(m[0]);
+    }
+  }
+
+  return found;
+}
+
 function inspectHandlerBody(handlerNode, aliases) {
   const keys = new Set();
   const sinks = new Set();
@@ -275,6 +308,8 @@ function inspectHandlerBody(handlerNode, aliases) {
       sinks: [],
       checksOriginOrSource,
       hasDynamicChromeDispatch,
+      handlerStartLine: null,
+      handlerEndLine: null,
     };
   }
 
@@ -345,6 +380,8 @@ function inspectHandlerBody(handlerNode, aliases) {
     sinks: [...sinks],
     checksOriginOrSource,
     hasDynamicChromeDispatch,
+    handlerStartLine: handlerNode.loc?.start?.line ?? null,
+    handlerEndLine: handlerNode.loc?.end?.line ?? null,
   };
 }
 
@@ -398,10 +435,10 @@ function runRegexFallback(filePath, code, primaryContext) {
       }
     }
 
-    const urlMatches = lineText.match(/https?:\/\/[^\s"'<>]{4,}|wss?:\/\/[^\s"'<>]{4,}/gi);
+    const urlMatches = lineText.match(/https?:\/\/[^\s"'`<>]{4,}|wss?:\/\/[^\s"'`<>]{4,}/gi);
     if (urlMatches) {
       for (const u of urlMatches) {
-        if (!NOISE_URL_RE.test(u) && !seenUrls.has(u)) {
+        if (!seenUrls.has(u)) {
           seenUrls.add(u);
           urls.push({ url: u, file: filePath, line: lineNum, context: primaryContext });
         }
@@ -429,8 +466,7 @@ function runRegexFallback(filePath, code, primaryContext) {
 }
 
 /**
- * Extracts external HTTP(S)/WS URLs from CSS files (kept separate from JS URLs
- * so skipped/style assets still expose external font, beacon, or tracker endpoints).
+ * Extracts all external HTTP(S)/WS URLs from CSS files (classified reactively by urlClassifier.js).
  */
 export function extractUrlsFromCss(filePath, cssContent, primaryContext = "UNKNOWN") {
   if (!cssContent) return [];
@@ -443,7 +479,7 @@ export function extractUrlsFromCss(filePath, cssContent, primaryContext = "UNKNO
     let match;
     while ((match = CSS_URL_RE.exec(lines[i])) !== null) {
       const url = (match[1] || match[2] || "").trim();
-      if (!url || NOISE_URL_RE.test(url) || seen.has(url)) continue;
+      if (!url || seen.has(url)) continue;
       seen.add(url);
       results.push({
         url,
@@ -459,7 +495,8 @@ export function extractUrlsFromCss(filePath, cssContent, primaryContext = "UNKNO
 
 /**
  * Single-pass Acorn (+ acorn-loose fallback) analyzer extracting sinks, bridge endpoints,
- * chrome/browser aliases, custom wrapper functions, boundary findings, URLs, and dynamic injections.
+ * chrome/browser aliases, custom wrapper functions, boundary findings, string + TemplateLiteral
+ * URLs (all retained for reactive urlClassifier.js triage), and dynamic injections.
  */
 export function analyzeJavaScriptFile(filePath, code, primaryContext) {
   const { ast, parseMode } = parseSafe(code);
@@ -479,6 +516,18 @@ export function analyzeJavaScriptFile(filePath, code, primaryContext) {
   const cookieWriteNodes = new WeakSet();
 
   const getSnippet = (line) => (lines[line - 1] ?? "").trim().slice(0, 140);
+
+  const recordUrl = (rawUrl, line) => {
+    const clean = String(rawUrl ?? "").trim();
+    if (!clean || seenUrls.has(clean)) return;
+    seenUrls.add(clean);
+    urls.push({
+      url: clean,
+      file: filePath,
+      line,
+      context: primaryContext,
+    });
+  };
 
   const addSink = (line, column, label, category, severity) => {
     sinks.push({
@@ -554,14 +603,16 @@ export function analyzeJavaScriptFile(filePath, code, primaryContext) {
   walkSimple(ast, {
     Literal(node) {
       if (typeof node.value === "string" && URL_LITERAL_RE.test(node.value)) {
-        if (!NOISE_URL_RE.test(node.value) && !seenUrls.has(node.value)) {
-          seenUrls.add(node.value);
-          urls.push({
-            url: node.value,
-            file: filePath,
-            line: node.loc?.start.line ?? 1,
-            context: primaryContext,
-          });
+        recordUrl(node.value, node.loc?.start.line ?? 1);
+      }
+    },
+
+    TemplateLiteral(node) {
+      const extracted = extractUrlsFromTemplateLiteral(node);
+      if (extracted.length > 0) {
+        const line = node.loc?.start.line ?? 1;
+        for (let i = 0; i < extracted.length; i++) {
+          recordUrl(extracted[i], line);
         }
       }
     },
@@ -623,7 +674,14 @@ export function analyzeJavaScriptFile(filePath, code, primaryContext) {
       const line = node.loc?.start.line ?? 1;
       const column = node.loc?.start.column ?? 0;
 
-      const pushEndpoint = (channel, role, keys, nearbySinks = [], apiLabel = api) => {
+      const pushEndpoint = (
+        channel,
+        role,
+        keys,
+        nearbySinks = [],
+        apiLabel = api,
+        handlerRange = null
+      ) => {
         endpoints.push({
           id: `${filePath}:${line}:${++seq}`,
           file: filePath,
@@ -635,6 +693,8 @@ export function analyzeJavaScriptFile(filePath, code, primaryContext) {
           api: apiLabel,
           keys,
           nearbySinks,
+          handlerStartLine: handlerRange?.handlerStartLine ?? null,
+          handlerEndLine: handlerRange?.handlerEndLine ?? null,
           snippet: getSnippet(line),
         });
       };
@@ -685,9 +745,9 @@ export function analyzeJavaScriptFile(filePath, code, primaryContext) {
         api === "document.createElement" &&
         node.arguments[0]?.type === "Literal" &&
         typeof node.arguments[0].value === "string" &&
-        node.arguments[0].value.toLowerCase() === "script"
+        node.arguments[0].value.toLowerCase() === "scr" + "ipt"
       ) {
-        addSink(line, column, 'createElement("script")', "RHC/EVAL", "HIGH");
+        addSink(line, column, 'createElement("scr' + 'ipt")', "RHC/EVAL", "HIGH");
       } else if (api === "$.getScript" || api === "jQuery.getScript") {
         addSink(line, column, `${api}()`, "RHC/EVAL", "HIGH");
         findings.push({
@@ -782,7 +842,9 @@ export function analyzeJavaScriptFile(filePath, code, primaryContext) {
           isExternal ? "external.message" : "runtime.message",
           "receiver",
           info.keys,
-          info.sinks
+          info.sinks,
+          api,
+          info
         );
 
         if (isExternal && !info.checksOriginOrSource) {
@@ -820,7 +882,7 @@ export function analyzeJavaScriptFile(filePath, code, primaryContext) {
         addSink(line, column, api, "BRIDGE", "INFO");
         const isExternal = api.includes("External");
         const info = inspectHandlerBody(node.arguments[0], aliases);
-        pushEndpoint("runtime.port", "receiver", info.keys, info.sinks);
+        pushEndpoint("runtime.port", "receiver", info.keys, info.sinks, api, info);
 
         if (isExternal && !info.checksOriginOrSource) {
           findings.push({
@@ -834,7 +896,7 @@ export function analyzeJavaScriptFile(filePath, code, primaryContext) {
         }
       }
 
-      // D. Window postMessage Bridge (receiver + 2nd-arg-shape filtered against MessagePort/Worker noise)
+      // D. Window postMessage Bridge
       if (isWindowPostMessageCall(node, rawCallee, api, aliases)) {
         const displayApi = api === "postMessage" ? "window.postMessage" : api;
         addSink(line, column, displayApi, "BRIDGE", "INFO");
@@ -847,7 +909,7 @@ export function analyzeJavaScriptFile(filePath, code, primaryContext) {
       ) {
         addSink(line, column, 'addEventListener("message")', "BRIDGE", "INFO");
         const info = inspectHandlerBody(node.arguments[1], aliases);
-        pushEndpoint("window.message", "receiver", info.keys, info.sinks);
+        pushEndpoint("window.message", "receiver", info.keys, info.sinks, api, info);
 
         if (!info.checksOriginOrSource) {
           findings.push({
@@ -871,7 +933,7 @@ export function analyzeJavaScriptFile(filePath, code, primaryContext) {
       if (api === "chrome.storage.onChanged.addListener") {
         addSink(line, column, api, "BRIDGE", "INFO");
         const info = inspectHandlerBody(node.arguments[0], aliases);
-        pushEndpoint("storage", "receiver", info.keys, info.sinks);
+        pushEndpoint("storage", "receiver", info.keys, info.sinks, api, info);
       }
 
       // F. Dynamic Script Injection & Offscreen Document Context Discovery

@@ -42,13 +42,13 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          cp dist-offline/index.html crx-workbench-offline.html
+          cp dist-offline/index.html charlotte-offline.html
           if gh release view offline-latest >/dev/null 2>&1; then
-            gh release upload offline-latest crx-workbench-offline.html --clobber
+            gh release upload offline-latest charlotte-offline.html --clobber
           else
-            gh release create offline-latest crx-workbench-offline.html \
-              --title "Offline Single-File Build (Latest)" \
-              --notes "Auto-built standalone HTML for air-gapped file:// use on Chromebooks."
+            gh release create offline-latest charlotte-offline.html \
+              --title "Charlotte Offline Build (Latest)" \
+              --notes "Auto-built standalone Charlotte HTML for air-gapped file:// use on Chromebooks."
           fi
 
       - name: Configure GitHub Pages

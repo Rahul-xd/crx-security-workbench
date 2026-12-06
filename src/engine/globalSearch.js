@@ -1,6 +1,7 @@
 export const SEARCH_LIMITS = {
-  MAX_TOTAL_MATCHES: 500,
-  MAX_MATCHES_PER_FILE: 40,
+  MAX_COUNT_PER_FILE: 200,      // Cap per-file match counting so broad queries stay <100ms
+  MAX_HITS_PER_FILE: 18,        // Store up to 18 rich hit previews per file
+  MAX_STORED_PREVIEWS: 1000,    // Global cap on stored hit preview objects (never starves file list)
   MAX_PREVIEW_CHARS: 180,
 };
 
@@ -62,8 +63,9 @@ function buildLinePreview(lineText, matchIdx, matchLen) {
 }
 
 /**
- * Pure, UI-free cross-file literal/regex search over canonical `file.content`.
- * Caps matches cleanly per file and globally to keep Chromebook search responsive.
+ * Non-starving cross-file literal/regex search over canonical `file.content`.
+ * Scans EVERY file in scope (never drops later files), caps per-file match counting at 200+
+ * for Chromebook speed, and stores up to 18 rich hit previews per file (1,000 previews total).
  */
 export function searchCachedFiles(files, options = {}) {
   const start = performance.now();
@@ -82,9 +84,11 @@ export function searchCachedFiles(files, options = {}) {
       query: "",
       scope,
       totalMatches: 0,
+      storedPreviews: 0,
       matchedFileCount: 0,
       scannedFileCount: 0,
       truncated: false,
+      hasCappedFileCounts: false,
       groups: [],
       durationMs: 0,
     };
@@ -103,7 +107,6 @@ export function searchCachedFiles(files, options = {}) {
         : new Set(selectedPaths ?? [])
       : null;
 
-  // Order files by review priority so caps always preserve Manifest & Core Scripts hits first
   const orderedFiles = [...(files ?? [])].sort((a, b) => {
     const pDiff =
       (GROUP_PRIORITY[a.priorityGroup] ?? 9) - (GROUP_PRIORITY[b.priorityGroup] ?? 9);
@@ -113,8 +116,10 @@ export function searchCachedFiles(files, options = {}) {
 
   const groups = [];
   let totalMatches = 0;
+  let storedPreviews = 0;
   let scannedFileCount = 0;
-  let truncated = false;
+  let previewsTruncated = false;
+  let hasCappedFileCounts = false;
 
   for (const file of orderedFiles) {
     if (!file || file.isBinary) continue;
@@ -133,7 +138,9 @@ export function searchCachedFiles(files, options = {}) {
     const lines = file.content.split("\n");
     const hits = [];
     let totalInFile = 0;
+    let countCapped = false;
     let truncatedInFile = false;
+    let firstMatchLine = 1;
 
     for (let lineIdx = 0; lineIdx < lines.length; lineIdx++) {
       const lineText = lines[lineIdx];
@@ -151,53 +158,60 @@ export function searchCachedFiles(files, options = {}) {
         }
 
         totalInFile += 1;
+        if (totalInFile === 1) {
+          firstMatchLine = lineIdx + 1;
+        }
 
-        if (totalMatches >= SEARCH_LIMITS.MAX_TOTAL_MATCHES) {
-          truncated = true;
+        if (
+          hits.length < SEARCH_LIMITS.MAX_HITS_PER_FILE &&
+          storedPreviews < SEARCH_LIMITS.MAX_STORED_PREVIEWS
+        ) {
+          const { preview, matchStart, matchEnd } = buildLinePreview(
+            lineText,
+            match.index,
+            matchText.length
+          );
+          hits.push({
+            line: lineIdx + 1,
+            column: match.index + 1,
+            matchText,
+            preview,
+            matchStart,
+            matchEnd,
+          });
+          storedPreviews += 1;
+        } else {
+          truncatedInFile = true;
+          if (storedPreviews >= SEARCH_LIMITS.MAX_STORED_PREVIEWS) {
+            previewsTruncated = true;
+          }
+        }
+
+        if (totalInFile >= SEARCH_LIMITS.MAX_COUNT_PER_FILE) {
+          countCapped = true;
+          hasCappedFileCounts = true;
           truncatedInFile = true;
           break;
         }
-
-        if (hits.length >= SEARCH_LIMITS.MAX_MATCHES_PER_FILE) {
-          truncatedInFile = true;
-          break;
-        }
-
-        const { preview, matchStart, matchEnd } = buildLinePreview(
-          lineText,
-          match.index,
-          matchText.length
-        );
-
-        hits.push({
-          line: lineIdx + 1,
-          column: match.index + 1,
-          matchText,
-          preview,
-          matchStart,
-          matchEnd,
-        });
-        totalMatches += 1;
       }
 
-      if (truncated || truncatedInFile) {
+      if (countCapped) {
         break;
       }
     }
 
-    if (hits.length > 0) {
+    if (totalInFile > 0) {
+      totalMatches += totalInFile;
       groups.push({
         file: file.path,
         contexts: file.contexts ?? ["UNKNOWN"],
         priorityGroup: file.priorityGroup ?? "noise_assets",
         totalInFile,
+        countCapped,
         truncatedInFile,
+        firstMatchLine,
         hits,
       });
-    }
-
-    if (truncated) {
-      break;
     }
   }
 
@@ -205,9 +219,11 @@ export function searchCachedFiles(files, options = {}) {
     query: trimmedQuery,
     scope,
     totalMatches,
+    storedPreviews,
     matchedFileCount: groups.length,
     scannedFileCount,
-    truncated,
+    truncated: previewsTruncated || hasCappedFileCounts,
+    hasCappedFileCounts,
     groups,
     durationMs: Math.round(performance.now() - start),
   };

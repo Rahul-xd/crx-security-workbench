@@ -20,6 +20,11 @@ import {
   assignPriorityGroup,
 } from "../engine/vendorAndEntropy.js";
 import {
+  normalizeDomainRule,
+  parseDomainListInput,
+} from "../engine/urlClassifier.js";
+import { getPermissionRule } from "../engine/permissionApiMap.js";
+import {
   storageGet,
   storageSet,
   storageGetJson,
@@ -32,6 +37,9 @@ const EXPORT_OPTIONS_STORAGE_KEY = "export_options";
 const WORD_WRAP_STORAGE_KEY = "word_wrap";
 const LEFT_PANE_WIDTH_KEY = "left_pane_width";
 const RIGHT_PANE_WIDTH_KEY = "right_pane_width";
+const URL_WATCHLIST_STORAGE_KEY = "url_watchlist";
+const URL_WHITELIST_STORAGE_KEY = "url_whitelist";
+const HIDE_SAFE_URLS_STORAGE_KEY = "hide_safe_urls";
 
 export const PANE_WIDTH_LIMITS = {
   LEFT_DEFAULT: 310,
@@ -88,12 +96,37 @@ function clampNumber(value, min, max, fallback) {
   return Math.min(max, Math.max(min, Math.round(num)));
 }
 
+function dedupeNormalizedRules(items) {
+  const out = [];
+  const seen = new Set();
+  for (const item of items ?? []) {
+    const norm = normalizeDomainRule(item);
+    if (norm && !seen.has(norm)) {
+      seen.add(norm);
+      out.push(norm);
+    }
+  }
+  return out;
+}
+
+function loadInitialDomainList(storageKey) {
+  const saved = storageGetJson(storageKey, null);
+  if (!Array.isArray(saved)) return [];
+  return dedupeNormalizedRules(saved);
+}
+
+function loadInitialHideSafeUrls() {
+  return storageGet(HIDE_SAFE_URLS_STORAGE_KEY, "true") !== "false";
+}
+
 function sanitizeExportOptions(raw, base = DEFAULT_EXPORT_OPTIONS) {
   const src = raw && typeof raw === "object" ? raw : {};
   const rawMaxTokens =
     src.maxTokensPerChunk !== undefined ? Number(src.maxTokensPerChunk) : base.maxTokensPerChunk;
   const maxTokensPerChunk =
-    Number.isFinite(rawMaxTokens) && rawMaxTokens >= 0 ? Math.trunc(rawMaxTokens) : base.maxTokensPerChunk;
+    Number.isFinite(rawMaxTokens) && rawMaxTokens >= 0
+      ? Math.trunc(rawMaxTokens)
+      : base.maxTokensPerChunk;
 
   const presetCandidate =
     typeof src.promptPreset === "string" ? src.promptPreset : base.promptPreset;
@@ -270,9 +303,15 @@ function applyFileUpdatedDelta(report, delta) {
     return file;
   });
 
-  const nextMetadata = delta.manifestEntrypoints
-    ? { ...report.metadata, manifestEntrypoints: delta.manifestEntrypoints }
-    : report.metadata;
+  const nextMetadata = {
+    ...report.metadata,
+    ...(delta.manifestEntrypoints
+      ? { manifestEntrypoints: delta.manifestEntrypoints }
+      : {}),
+    ...(delta.permissionUsage
+      ? { permissionUsage: delta.permissionUsage }
+      : {}),
+  };
 
   return {
     ...report,
@@ -309,6 +348,10 @@ export const useWorkbenchStore = create((set, get) => ({
   ignoreGlobs: loadInitialIgnoreGlobs(),
   selectionRules: loadInitialSelectionRules(),
   exportOptions: loadInitialExportOptions(),
+  urlWatchlist: loadInitialDomainList(URL_WATCHLIST_STORAGE_KEY),
+  urlWhitelist: loadInitialDomainList(URL_WHITELIST_STORAGE_KEY),
+  hideSafeUrls: loadInitialHideSafeUrls(),
+  activePermissionAudit: null,
   leftPaneWidth: loadInitialLeftPaneWidth(),
   rightPaneWidth: loadInitialRightPaneWidth(),
   globalSearchQuery: "",
@@ -331,6 +374,7 @@ export const useWorkbenchStore = create((set, get) => ({
       fileActionNotice: null,
       error: null,
       isSearching: false,
+      activePermissionAudit: null,
       globalSearchQuery: "",
       globalSearchResults: null,
       globalSearchError: null,
@@ -385,6 +429,7 @@ export const useWorkbenchStore = create((set, get) => ({
         contextFilter: "ALL",
         includedOnly: false,
         selectionRules: { ...DEFAULT_SELECTION_RULES },
+        activePermissionAudit: null,
         globalSearchQuery: "",
         globalSearchResults: null,
         isSearching: false,
@@ -415,6 +460,7 @@ export const useWorkbenchStore = create((set, get) => ({
       fileActionNotice: null,
       error: null,
       isSearching: false,
+      activePermissionAudit: null,
       globalSearchQuery: "",
       globalSearchResults: null,
       globalSearchError: null,
@@ -466,6 +512,7 @@ export const useWorkbenchStore = create((set, get) => ({
         contextFilter: "ALL",
         includedOnly: false,
         selectionRules: { ...DEFAULT_SELECTION_RULES },
+        activePermissionAudit: null,
         globalSearchQuery: "",
         globalSearchResults: null,
         isSearching: false,
@@ -503,6 +550,7 @@ export const useWorkbenchStore = create((set, get) => ({
       fileFilter: "",
       contextFilter: "ALL",
       includedOnly: false,
+      activePermissionAudit: null,
       globalSearchQuery: "",
       globalSearchResults: null,
       isSearching: false,
@@ -727,10 +775,222 @@ export const useWorkbenchStore = create((set, get) => ({
   toggleFlowsThisFileOnly: () =>
     set((s) => ({ flowsThisFileOnly: !s.flowsThisFileOnly })),
 
+  // URL Watchlist / Whitelist & Hide Safe Actions
+  addWatchlistRule: (rule) => {
+    const norm = normalizeDomainRule(rule);
+    if (!norm) return false;
+
+    const { urlWatchlist, urlWhitelist } = get();
+    const nextWatch = urlWatchlist.includes(norm)
+      ? urlWatchlist
+      : [...urlWatchlist, norm];
+    const nextWhite = urlWhitelist.filter((item) => item !== norm);
+
+    storageSetJson(URL_WATCHLIST_STORAGE_KEY, nextWatch);
+    if (nextWhite.length !== urlWhitelist.length) {
+      storageSetJson(URL_WHITELIST_STORAGE_KEY, nextWhite);
+    }
+
+    set({
+      urlWatchlist: nextWatch,
+      urlWhitelist: nextWhite,
+    });
+    return true;
+  },
+
+  removeWatchlistRule: (rule) => {
+    const norm = normalizeDomainRule(rule);
+    if (!norm) return;
+    const nextWatch = get().urlWatchlist.filter((item) => item !== norm);
+    storageSetJson(URL_WATCHLIST_STORAGE_KEY, nextWatch);
+    set({ urlWatchlist: nextWatch });
+  },
+
+  addWhitelistRule: (rule) => {
+    const norm = normalizeDomainRule(rule);
+    if (!norm) return false;
+
+    const { urlWatchlist, urlWhitelist } = get();
+    const nextWhite = urlWhitelist.includes(norm)
+      ? urlWhitelist
+      : [...urlWhitelist, norm];
+    const nextWatch = urlWatchlist.filter((item) => item !== norm);
+
+    storageSetJson(URL_WHITELIST_STORAGE_KEY, nextWhite);
+    if (nextWatch.length !== urlWatchlist.length) {
+      storageSetJson(URL_WATCHLIST_STORAGE_KEY, nextWatch);
+    }
+
+    set({
+      urlWatchlist: nextWatch,
+      urlWhitelist: nextWhite,
+    });
+    return true;
+  },
+
+  removeWhitelistRule: (rule) => {
+    const norm = normalizeDomainRule(rule);
+    if (!norm) return;
+    const nextWhite = get().urlWhitelist.filter((item) => item !== norm);
+    storageSetJson(URL_WHITELIST_STORAGE_KEY, nextWhite);
+    set({ urlWhitelist: nextWhite });
+  },
+
+  importDomainLists: (rawInput, mode = "merge", targetList = "watchlist") => {
+    const parsed = parseDomainListInput(rawInput);
+    const { urlWatchlist, urlWhitelist } = get();
+
+    let nextWatch = [...urlWatchlist];
+    let nextWhite = [...urlWhitelist];
+    let addedCount = 0;
+
+    if (parsed.format === "schema") {
+      const incomingWatch = parsed.watchlist ?? [];
+      const incomingWatchSet = new Set(incomingWatch);
+      // Watchlist takes precedence over Whitelist on conflict within the same import
+      const incomingWhite = (parsed.whitelist ?? []).filter((r) => !incomingWatchSet.has(r));
+
+      if (mode === "replace") {
+        nextWatch = incomingWatch;
+        nextWhite = incomingWhite;
+        addedCount = nextWatch.length + nextWhite.length;
+      } else {
+        const incomingWhiteSet = new Set(incomingWhite);
+        const filteredPrevWatch = nextWatch.filter((r) => !incomingWhiteSet.has(r));
+        const filteredPrevWhite = nextWhite.filter((r) => !incomingWatchSet.has(r));
+
+        const mergedWatch = dedupeNormalizedRules([...filteredPrevWatch, ...incomingWatch]);
+        const mergedWhite = dedupeNormalizedRules([...filteredPrevWhite, ...incomingWhite]);
+
+        addedCount =
+          Math.max(0, mergedWatch.length - filteredPrevWatch.length) +
+          Math.max(0, mergedWhite.length - filteredPrevWhite.length);
+        nextWatch = mergedWatch;
+        nextWhite = mergedWhite;
+      }
+    } else {
+      const incoming = parsed.items ?? [];
+      const incomingSet = new Set(incoming);
+
+      if (targetList === "whitelist") {
+        if (mode === "replace") {
+          nextWhite = incoming;
+          nextWatch = nextWatch.filter((r) => !incomingSet.has(r));
+          addedCount = nextWhite.length;
+        } else {
+          const prevLen = nextWhite.length;
+          nextWhite = dedupeNormalizedRules([...nextWhite, ...incoming]);
+          nextWatch = nextWatch.filter((r) => !incomingSet.has(r));
+          addedCount = Math.max(0, nextWhite.length - prevLen);
+        }
+      } else {
+        if (mode === "replace") {
+          nextWatch = incoming;
+          nextWhite = nextWhite.filter((r) => !incomingSet.has(r));
+          addedCount = nextWatch.length;
+        } else {
+          const prevLen = nextWatch.length;
+          nextWatch = dedupeNormalizedRules([...nextWatch, ...incoming]);
+          nextWhite = nextWhite.filter((r) => !incomingSet.has(r));
+          addedCount = Math.max(0, nextWatch.length - prevLen);
+        }
+      }
+    }
+
+    storageSetJson(URL_WATCHLIST_STORAGE_KEY, nextWatch);
+    storageSetJson(URL_WHITELIST_STORAGE_KEY, nextWhite);
+    set({
+      urlWatchlist: nextWatch,
+      urlWhitelist: nextWhite,
+    });
+
+    return {
+      format: parsed.format,
+      mode,
+      addedCount,
+      watchlistCount: nextWatch.length,
+      whitelistCount: nextWhite.length,
+    };
+  },
+
+  clearDomainList: (target = "watchlist") => {
+    if (target === "whitelist") {
+      storageSetJson(URL_WHITELIST_STORAGE_KEY, []);
+      set({ urlWhitelist: [] });
+    } else if (target === "both") {
+      storageSetJson(URL_WATCHLIST_STORAGE_KEY, []);
+      storageSetJson(URL_WHITELIST_STORAGE_KEY, []);
+      set({ urlWatchlist: [], urlWhitelist: [] });
+    } else {
+      storageSetJson(URL_WATCHLIST_STORAGE_KEY, []);
+      set({ urlWatchlist: [] });
+    }
+  },
+
+  setHideSafeUrls: (value) => {
+    const next = Boolean(value);
+    storageSet(HIDE_SAFE_URLS_STORAGE_KEY, next ? "true" : "false");
+    set({ hideSafeUrls: next });
+  },
+
+  toggleHideSafeUrls: () => {
+    const next = !get().hideSafeUrls;
+    storageSet(HIDE_SAFE_URLS_STORAGE_KEY, next ? "true" : "false");
+    set({ hideSafeUrls: next });
+  },
+
+  // Permission Audit -> Worker Search Bridge
+  auditPermission: async (permission, scope = "core") => {
+    const state = get();
+    if (!state.report || !permission) return;
+
+    const rule = getPermissionRule(permission);
+    const validScope = scope === "all" || scope === "selected" ? scope : "core";
+
+    const auditInfo = {
+      permission: rule.permission,
+      regexPattern: rule.regexPattern,
+      isImplicit: rule.isImplicit,
+      implicitReason: rule.implicitReason,
+      includesDnrStatic: rule.includesDnrStatic,
+    };
+
+    if (!rule.regexPattern) {
+      searchRunCounter += 1;
+      set({
+        rightTab: "search",
+        activePermissionAudit: auditInfo,
+        globalSearchQuery: "",
+        globalSearchResults: null,
+        isSearching: false,
+        globalSearchError: null,
+      });
+      return;
+    }
+
+    set({
+      rightTab: "search",
+      activePermissionAudit: auditInfo,
+      globalSearchOptions: {
+        isRegex: true,
+        caseSensitive: false,
+        wholeWord: false,
+        scope: validScope,
+      },
+      globalSearchQuery: rule.regexPattern,
+      globalSearchError: null,
+    });
+
+    await get().runGlobalSearch(rule.regexPattern);
+  },
+
+  clearPermissionAudit: () => set({ activePermissionAudit: null }),
+
   setGlobalSearchQuery: (query) =>
     set({
       globalSearchQuery: String(query ?? ""),
       globalSearchError: null,
+      activePermissionAudit: null,
     }),
 
   setGlobalSearchOptions: (patch) => {
@@ -814,6 +1074,7 @@ export const useWorkbenchStore = create((set, get) => ({
       globalSearchResults: null,
       isSearching: false,
       globalSearchError: null,
+      activePermissionAudit: null,
     });
   },
 
@@ -1040,7 +1301,7 @@ export const useWorkbenchStore = create((set, get) => ({
   },
 
   buildChunkedXmlBundle: (overrideOptions = null) => {
-    const { report, selectedPaths, exportOptions } = get();
+    const { report, selectedPaths, exportOptions, urlWatchlist, urlWhitelist } = get();
     if (!report) return null;
 
     const merged = overrideOptions
@@ -1050,17 +1311,21 @@ export const useWorkbenchStore = create((set, get) => ({
     return exportChunkedGeminiXml(report, {
       ...merged,
       selectedPaths,
+      watchlist: urlWatchlist,
+      whitelist: urlWhitelist,
     });
   },
 
   buildXmlBundle: () => {
-    const { report, selectedPaths, exportOptions } = get();
+    const { report, selectedPaths, exportOptions, urlWatchlist, urlWhitelist } = get();
     if (!report) return "";
     return exportGeminiXml(report, {
       selectedPaths,
       stripMediaB64: exportOptions.stripMediaB64,
       useCanonicalContent: exportOptions.useCanonicalContent,
       promptPreset: exportOptions.promptPreset,
+      watchlist: urlWatchlist,
+      whitelist: urlWhitelist,
     });
   },
 }));

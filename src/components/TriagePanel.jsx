@@ -9,10 +9,25 @@ import {
   Loader2,
   ChevronDown,
   ChevronUp,
+  ChevronRight,
   ListChecks,
   Filter,
+  Copy,
+  Check,
+  Ban,
+  ShieldCheck,
+  Download,
+  Upload,
+  Trash2,
+  Plus,
+  SlidersHorizontal,
+  FileCode,
 } from "lucide-react";
 import { useWorkbenchStore } from "../store/useWorkbenchStore.js";
+import {
+  classifyUrls,
+  splitUrlForDisplay,
+} from "../engine/urlClassifier.js";
 
 const SENSITIVE_PERMS = new Set([
   "cookies",
@@ -62,6 +77,79 @@ const ENTRYPOINT_STATUS_STYLE = {
   MISSING: "border-red-700/80 bg-red-950/80 text-red-200",
 };
 
+const URL_CATEGORY_CARD_BORDER = {
+  threat: "border-l-red-500 border-red-900/70",
+  flagged: "border-l-orange-500 border-orange-950/80",
+  script: "border-l-amber-400 border-amber-950/80",
+  http: "border-l-yellow-500 border-yellow-950/80",
+  other: "border-l-slate-700 border-slate-800",
+  safe: "border-l-emerald-700 border-slate-800",
+};
+
+const URL_CATEGORY_BADGE = {
+  threat: "border-red-600 bg-red-950/90 text-red-200",
+  flagged: "border-orange-700 bg-orange-950/90 text-orange-200",
+  script: "border-amber-700 bg-amber-950/90 text-amber-200",
+  http: "border-yellow-700 bg-yellow-950/80 text-yellow-200",
+  other: "border-slate-700 bg-slate-800 text-slate-300",
+  safe: "border-emerald-800 bg-emerald-950/80 text-emerald-300",
+};
+
+const URL_CATEGORY_FILTERS = [
+  { id: "all", label: "All" },
+  { id: "threat", label: "Threats" },
+  { id: "flagged", label: "Flagged" },
+  { id: "script", label: "Scripts" },
+  { id: "http", label: "HTTP" },
+  { id: "safe", label: "Safe" },
+];
+
+const INITIAL_HITS_WHEN_MANY_FILES = 4;
+
+async function copyTextSafe(text) {
+  if (navigator.clipboard && typeof navigator.clipboard.writeText === "function") {
+    try {
+      await navigator.clipboard.writeText(text);
+      return true;
+    } catch {
+      // Fall back to execCommand on restricted file:// origins
+    }
+  }
+
+  const textarea = document.createElement("textarea");
+  textarea.value = text;
+  textarea.setAttribute("readonly", "");
+  textarea.style.position = "fixed";
+  textarea.style.opacity = "0";
+  document.body.appendChild(textarea);
+  textarea.select();
+  let ok = false;
+  try {
+    ok = document.execCommand("copy");
+  } catch {
+    ok = false;
+  }
+  document.body.removeChild(textarea);
+  return ok;
+}
+
+function triggerJsonDownload(obj, fileName) {
+  const blob = new Blob([JSON.stringify(obj, null, 2) + "\n"], {
+    type: "application/json;charset=utf-8",
+  });
+  const url = URL.createObjectURL(blob);
+  const anchor = document.createElement("a");
+  anchor.href = url;
+  anchor.download = fileName;
+  anchor.click();
+  setTimeout(() => URL.revokeObjectURL(url), 1500);
+}
+
+function extractMatchedRuleFromReason(reason, fallbackHost) {
+  const m = String(reason ?? "").match(/"([^"]+)"/);
+  return m ? m[1] : fallbackHost;
+}
+
 function HopButton({ roleLabel, endpoint, onJump }) {
   return (
     <button
@@ -108,6 +196,30 @@ function HighlightedPreview({ preview, matchStart, matchEnd }) {
   );
 }
 
+function FormattedUrlDisplay({ url, isThreat }) {
+  const { protoPrefix, authority, rest } = splitUrlForDisplay(url);
+
+  if (!authority) {
+    return (
+      <span className={isThreat ? "text-red-200" : "text-sky-300"}>{url}</span>
+    );
+  }
+
+  return (
+    <span className="break-all">
+      <span className={isThreat ? "text-red-400/80" : "text-slate-400"}>
+        {protoPrefix}
+      </span>
+      <strong className={isThreat ? "font-bold text-red-200" : "font-bold text-sky-200"}>
+        {authority}
+      </strong>
+      <span className={isThreat ? "text-red-300/90" : "text-sky-300/85"}>
+        {rest}
+      </span>
+    </span>
+  );
+}
+
 export default function TriagePanel() {
   const report = useWorkbenchStore((s) => s.report);
   const activePath = useWorkbenchStore((s) => s.activePath);
@@ -118,6 +230,10 @@ export default function TriagePanel() {
   const globalSearchResults = useWorkbenchStore((s) => s.globalSearchResults);
   const isSearching = useWorkbenchStore((s) => s.isSearching);
   const globalSearchError = useWorkbenchStore((s) => s.globalSearchError);
+  const urlWatchlist = useWorkbenchStore((s) => s.urlWatchlist);
+  const urlWhitelist = useWorkbenchStore((s) => s.urlWhitelist);
+  const hideSafeUrls = useWorkbenchStore((s) => s.hideSafeUrls);
+  const activePermissionAudit = useWorkbenchStore((s) => s.activePermissionAudit);
 
   const setRightTab = useWorkbenchStore((s) => s.setRightTab);
   const toggleFlowsThisFileOnly = useWorkbenchStore((s) => s.toggleFlowsThisFileOnly);
@@ -126,13 +242,37 @@ export default function TriagePanel() {
   const setGlobalSearchOptions = useWorkbenchStore((s) => s.setGlobalSearchOptions);
   const runGlobalSearch = useWorkbenchStore((s) => s.runGlobalSearch);
   const clearGlobalSearch = useWorkbenchStore((s) => s.clearGlobalSearch);
+  const addWatchlistRule = useWorkbenchStore((s) => s.addWatchlistRule);
+  const removeWatchlistRule = useWorkbenchStore((s) => s.removeWatchlistRule);
+  const addWhitelistRule = useWorkbenchStore((s) => s.addWhitelistRule);
+  const removeWhitelistRule = useWorkbenchStore((s) => s.removeWhitelistRule);
+  const importDomainLists = useWorkbenchStore((s) => s.importDomainLists);
+  const clearDomainList = useWorkbenchStore((s) => s.clearDomainList);
+  const toggleHideSafeUrls = useWorkbenchStore((s) => s.toggleHideSafeUrls);
+  const auditPermission = useWorkbenchStore((s) => s.auditPermission);
+  const clearPermissionAudit = useWorkbenchStore((s) => s.clearPermissionAudit);
 
   const [riskFilter, setRiskFilter] = useState("ALL");
   const [findingSevFilter, setFindingSevFilter] = useState("ALL");
   const [urlFilter, setUrlFilter] = useState("");
+  const [urlCategoryFilter, setUrlCategoryFilter] = useState("all");
+  const [copiedUrlKey, setCopiedUrlKey] = useState(null);
   const [entrypointsOpen, setEntrypointsOpen] = useState(false);
 
+  // Watchlist / Whitelist Manager drawer state
+  const [listsDrawerOpen, setListsDrawerOpen] = useState(false);
+  const [activeListTab, setActiveListTab] = useState("watchlist");
+  const [newRuleDraft, setNewRuleDraft] = useState("");
+  const [importDraft, setImportDraft] = useState("");
+  const [listsNotice, setListsNotice] = useState(null);
+  const [copiedListsJson, setCopiedListsJson] = useState(false);
+
+  // Collapsible Global Search file group state
+  const [collapsedSearchFiles, setCollapsedSearchFiles] = useState(() => new Set());
+  const [expandedHitFiles, setExpandedHitFiles] = useState(() => new Set());
+
   const globalSearchInputRef = useRef(null);
+  const listsFileInputRef = useRef(null);
   const searchDebounceRef = useRef(null);
 
   const meta = report?.metadata ?? null;
@@ -142,6 +282,7 @@ export default function TriagePanel() {
   const cssUrls = report?.cssUrls ?? [];
   const dnrSummary = meta?.dnrSummary ?? null;
   const manifestEntrypoints = meta?.manifestEntrypoints ?? [];
+  const permissionUsage = meta?.permissionUsage ?? {};
 
   useEffect(() => {
     return () => {
@@ -150,6 +291,12 @@ export default function TriagePanel() {
       }
     };
   }, []);
+
+  // Reset per-query collapse/expand state whenever a new Global Search result arrives
+  useEffect(() => {
+    setCollapsedSearchFiles(new Set());
+    setExpandedHitFiles(new Set());
+  }, [globalSearchResults]);
 
   // Listen for Ctrl+Shift+F focus request and Esc close-overlay event
   useEffect(() => {
@@ -163,6 +310,7 @@ export default function TriagePanel() {
     };
     const onCloseOverlays = () => {
       setEntrypointsOpen(false);
+      setListsDrawerOpen(false);
     };
 
     window.addEventListener("crx-wb:focus-global-search", onFocusGlobalSearch);
@@ -206,21 +354,57 @@ export default function TriagePanel() {
     return findings.filter((f) => f.severity === findingSevFilter);
   }, [findings, findingSevFilter]);
 
-  const filteredUrls = useMemo(() => {
-    const q = urlFilter.trim().toLowerCase();
-    if (!q) return urls;
-    return urls.filter(
-      (u) => u.url.toLowerCase().includes(q) || u.file.toLowerCase().includes(q)
-    );
-  }, [urls, urlFilter]);
+  // Reactive offline URL classification combining JS/code URLs + CSS-sourced URLs
+  const classifiedAllUrls = useMemo(() => {
+    const combined = [
+      ...urls.map((u) => ({ ...u, source: "code" })),
+      ...cssUrls.map((u) => ({ ...u, source: "css" })),
+    ];
+    return classifyUrls(combined, {
+      watchlist: urlWatchlist,
+      whitelist: urlWhitelist,
+    });
+  }, [urls, cssUrls, urlWatchlist, urlWhitelist]);
 
-  const filteredCssUrls = useMemo(() => {
+  const urlCategoryCounts = useMemo(() => {
+    const counts = {
+      all: classifiedAllUrls.length,
+      threat: 0,
+      flagged: 0,
+      script: 0,
+      http: 0,
+      other: 0,
+      safe: 0,
+    };
+    for (const item of classifiedAllUrls) {
+      const cat = item.classification.category;
+      if (counts[cat] !== undefined) counts[cat] += 1;
+    }
+    return counts;
+  }, [classifiedAllUrls]);
+
+  const visibleClassifiedUrls = useMemo(() => {
     const q = urlFilter.trim().toLowerCase();
-    if (!q) return cssUrls;
-    return cssUrls.filter(
-      (u) => u.url.toLowerCase().includes(q) || u.file.toLowerCase().includes(q)
-    );
-  }, [cssUrls, urlFilter]);
+    return classifiedAllUrls.filter((item) => {
+      const cat = item.classification.category;
+
+      if (urlCategoryFilter !== "all") {
+        if (cat !== urlCategoryFilter) return false;
+      } else if (hideSafeUrls && cat === "safe") {
+        return false;
+      }
+
+      if (q) {
+        const matchesQuery =
+          item.url.toLowerCase().includes(q) ||
+          item.file.toLowerCase().includes(q) ||
+          item.classification.label.toLowerCase().includes(q);
+        if (!matchesQuery) return false;
+      }
+
+      return true;
+    });
+  }, [classifiedAllUrls, urlCategoryFilter, hideSafeUrls, urlFilter]);
 
   const entrypointStats = useMemo(() => {
     let missing = 0;
@@ -233,8 +417,10 @@ export default function TriagePanel() {
   }, [manifestEntrypoints]);
 
   const permissions = meta?.permissions ?? [];
+  const optionalPermissions = meta?.optionalPermissions ?? [];
   const hostPermissions = meta?.hostPermissions ?? [];
-  const totalUrlCount = urls.length + cssUrls.length;
+  const totalUrlCount = classifiedAllUrls.length;
+  const threatUrlCount = urlCategoryCounts.threat;
 
   const dnrHasCritical = Boolean(dnrSummary && dnrSummary.securityHeaderStrips > 0);
   const dnrHasHigh = Boolean(
@@ -242,13 +428,87 @@ export default function TriagePanel() {
   );
 
   const handleDnrSummaryClick = () => {
-    const firstRuleset = dnrSummary?.rulesets?.find((r) => r.status === "parsed")?.path
-      || meta?.dnrRulePaths?.[0];
+    const firstRuleset =
+      dnrSummary?.rulesets?.find((r) => r.status === "parsed")?.path ||
+      meta?.dnrRulePaths?.[0];
     if (firstRuleset) {
       jumpToLocation(firstRuleset, 1);
     } else {
       setRightTab("findings");
     }
+  };
+
+  const handleCopyUrl = async (url, key) => {
+    const ok = await copyTextSafe(url);
+    if (ok) {
+      setCopiedUrlKey(key);
+      setTimeout(() => {
+        setCopiedUrlKey((prev) => (prev === key ? null : prev));
+      }, 1400);
+    }
+  };
+
+  const showTempListsNotice = (msg) => {
+    setListsNotice(msg);
+    setTimeout(() => {
+      setListsNotice((prev) => (prev === msg ? null : prev));
+    }, 3000);
+  };
+
+  const handleAddSingleRule = (e) => {
+    e.preventDefault();
+    const raw = newRuleDraft.trim();
+    if (!raw) return;
+    const ok =
+      activeListTab === "watchlist"
+        ? addWatchlistRule(raw)
+        : addWhitelistRule(raw);
+    if (ok) {
+      setNewRuleDraft("");
+    }
+  };
+
+  const handleImportListsText = (mode) => {
+    const raw = importDraft.trim();
+    if (!raw) return;
+    const summary = importDomainLists(raw, mode, activeListTab);
+    setImportDraft("");
+    showTempListsNotice(
+      `${mode === "replace" ? "Replaced" : "Merged"} (${summary.watchlistCount} watch / ${summary.whitelistCount} white)`
+    );
+  };
+
+  const handleImportListsFile = async (e) => {
+    const file = e.target.files?.[0];
+    e.target.value = "";
+    if (!file) return;
+    try {
+      const text = await file.text();
+      setImportDraft(text);
+      showTempListsNotice(`Loaded "${file.name}" — choose Merge or Replace below.`);
+    } catch {
+      showTempListsNotice("Failed to read selected file.");
+    }
+  };
+
+  const handleCopyListsJson = async () => {
+    const payload = JSON.stringify(
+      { watchlist: urlWatchlist, whitelist: urlWhitelist },
+      null,
+      2
+    );
+    const ok = await copyTextSafe(payload);
+    if (ok) {
+      setCopiedListsJson(true);
+      setTimeout(() => setCopiedListsJson(false), 1500);
+    }
+  };
+
+  const handleExportListsJson = () => {
+    triggerJsonDownload(
+      { watchlist: urlWatchlist, whitelist: urlWhitelist },
+      "charlotte-url-lists.json"
+    );
   };
 
   const handleGlobalSearchInputChange = (e) => {
@@ -291,9 +551,100 @@ export default function TriagePanel() {
     }
   };
 
+  const searchGroups = globalSearchResults?.groups ?? [];
+  const allSearchGroupsCollapsed =
+    searchGroups.length > 0 && collapsedSearchFiles.size >= searchGroups.length;
+
+  const toggleCollapseAllSearch = () => {
+    if (allSearchGroupsCollapsed) {
+      setCollapsedSearchFiles(new Set());
+    } else {
+      setCollapsedSearchFiles(new Set(searchGroups.map((g) => g.file)));
+    }
+  };
+
+  const toggleSingleSearchGroup = (filePath) => {
+    setCollapsedSearchFiles((prev) => {
+      const next = new Set(prev);
+      if (next.has(filePath)) next.delete(filePath);
+      else next.add(filePath);
+      return next;
+    });
+  };
+
+  const expandAllHitsInFile = (filePath) => {
+    setExpandedHitFiles((prev) => {
+      const next = new Set(prev);
+      next.add(filePath);
+      return next;
+    });
+  };
+
+  const renderPermissionPill = (perm, isOptional) => {
+    const usage = permissionUsage[perm] ?? null;
+    const isSensitive = SENSITIVE_PERMS.has(perm);
+    const isImplicit = Boolean(usage?.isImplicit);
+    const count = usage?.count ?? null;
+    const isUnused = !isImplicit && count === 0;
+
+    let tooltip = isOptional ? `Optional permission: ${perm}` : `Permission: ${perm}`;
+    if (usage) {
+      if (isImplicit) {
+        tooltip = `${perm} (implicit) — ${usage.implicitReason || "Behavioral permission"}. Click to search related APIs.`;
+      } else if (usage.dnrStaticRules > 0) {
+        tooltip = `${perm}: ${usage.jsCount} core JS hit(s) + ${usage.dnrStaticRules} static DNR rule(s). Click to search core JS usages.`;
+      } else {
+        tooltip = `${perm}: ${usage.jsCount} hit(s) across ${usage.fileCount} core JS file(s). Click to audit usages.`;
+      }
+    }
+
+    let pillClasses;
+    if (isUnused) {
+      pillClasses =
+        "border-amber-600/90 bg-amber-950/75 text-amber-200 hover:border-amber-400 hover:bg-amber-900/70";
+    } else if (isSensitive) {
+      pillClasses =
+        "border-orange-700/80 bg-orange-950/80 text-orange-200 hover:border-orange-400 hover:bg-orange-900/80";
+    } else {
+      pillClasses =
+        "border-slate-700 bg-slate-800 text-slate-300 hover:border-sky-500 hover:bg-slate-700";
+    }
+
+    return (
+      <button
+        key={`${isOptional ? "opt" : "req"}-${perm}`}
+        type="button"
+        onClick={() => auditPermission(perm, "core")}
+        title={tooltip}
+        className={`inline-flex items-center gap-1 rounded border px-1.5 py-0.5 font-mono text-[10px] font-semibold transition ${pillClasses}`}
+      >
+        <span>{perm}</span>
+        {isOptional && (
+          <span className="text-[8px] font-normal text-slate-400">opt</span>
+        )}
+        {usage &&
+          (isImplicit ? (
+            <span className="text-[9px] font-normal text-slate-400">implicit</span>
+          ) : (
+            <span
+              className={
+                isUnused
+                  ? "text-[9px] font-bold text-amber-300"
+                  : "text-[9px] opacity-80"
+              }
+            >
+              · {count}
+            </span>
+          ))}
+      </button>
+    );
+  };
+
+  const activeListItems = activeListTab === "watchlist" ? urlWatchlist : urlWhitelist;
+
   return (
     <aside className="flex min-h-0 flex-col bg-slate-900/90">
-      {/* Compact Manifest Surface + DNR + Entrypoints Cross-Check */}
+      {/* Compact Manifest Surface + Clickable Permission Pills + DNR + Entrypoints */}
       {meta && (
         <div className="shrink-0 border-b border-slate-800 bg-slate-950/70 px-3 py-2">
           <div className="mb-1.5 flex items-center justify-between gap-2">
@@ -339,8 +690,9 @@ export default function TriagePanel() {
             </div>
           </div>
 
-          <div className="flex max-h-20 flex-wrap gap-1 overflow-y-auto">
+          <div className="flex max-h-24 flex-wrap gap-1 overflow-y-auto">
             {permissions.length === 0 &&
+              optionalPermissions.length === 0 &&
               hostPermissions.length === 0 &&
               (!dnrSummary || dnrSummary.totalRulesets === 0) && (
                 <span className="font-mono text-[10px] text-slate-500">
@@ -348,21 +700,8 @@ export default function TriagePanel() {
                 </span>
               )}
 
-            {permissions.map((perm) => {
-              const isSensitive = SENSITIVE_PERMS.has(perm);
-              return (
-                <span
-                  key={`perm-${perm}`}
-                  className={
-                    isSensitive
-                      ? "rounded border border-orange-700/80 bg-orange-950/80 px-1.5 py-0.5 font-mono text-[10px] font-semibold text-orange-200"
-                      : "rounded border border-slate-700 bg-slate-800 px-1.5 py-0.5 font-mono text-[10px] text-slate-300"
-                  }
-                >
-                  {perm}
-                </span>
-              );
-            })}
+            {permissions.map((perm) => renderPermissionPill(perm, false))}
+            {optionalPermissions.map((perm) => renderPermissionPill(perm, true))}
 
             {hostPermissions.map((host) => {
               const isBroad =
@@ -484,7 +823,7 @@ export default function TriagePanel() {
               : "border-transparent text-slate-400 hover:text-slate-200"
           }`}
         >
-          <Globe className="h-3 w-3 shrink-0" />
+          <Globe className={`h-3 w-3 shrink-0 ${threatUrlCount > 0 ? "text-red-400" : ""}`} />
           <span className="truncate">URLs ({totalUrlCount})</span>
         </button>
 
@@ -499,7 +838,10 @@ export default function TriagePanel() {
         >
           <Search className="h-3 w-3 shrink-0" />
           <span className="truncate">
-            Search{globalSearchResults ? ` (${globalSearchResults.totalMatches})` : ""}
+            Search
+            {globalSearchResults
+              ? ` (${globalSearchResults.totalMatches}${globalSearchResults.hasCappedFileCounts ? "+" : ""})`
+              : ""}
           </span>
         </button>
       </div>
@@ -674,14 +1016,15 @@ export default function TriagePanel() {
 
         {rightTab === "urls" && (
           <div>
-            {totalUrlCount > 0 && (
-              <div className="relative mb-2.5">
+            {/* URL Filter Bar + Hide Safe + Lists Manager Toggle */}
+            <div className="mb-2 flex items-center gap-1.5">
+              <div className="relative min-w-0 flex-1">
                 <Search className="pointer-events-none absolute top-1/2 left-2.5 h-3.5 w-3.5 -translate-y-1/2 text-slate-500" />
                 <input
                   type="text"
                   value={urlFilter}
                   onChange={(e) => setUrlFilter(e.target.value)}
-                  placeholder="Filter extracted URLs or files..."
+                  placeholder="Filter URLs, hosts, or files..."
                   className="w-full rounded-md border border-slate-700 bg-slate-950 py-1.5 pr-7 pl-8 text-xs text-slate-200 placeholder-slate-500 outline-none focus:border-sky-500"
                 />
                 {urlFilter && (
@@ -695,82 +1038,442 @@ export default function TriagePanel() {
                   </button>
                 )}
               </div>
+
+              <button
+                type="button"
+                onClick={() => setListsDrawerOpen((prev) => !prev)}
+                className={`inline-flex shrink-0 items-center gap-1 rounded-md border px-2 py-1.5 text-[11px] font-semibold transition ${
+                  listsDrawerOpen
+                    ? "border-sky-500 bg-sky-950 text-sky-200"
+                    : "border-slate-700 bg-slate-800 text-slate-200 hover:bg-slate-700"
+                }`}
+                title="Manage offline Watchlist & Whitelist rules"
+              >
+                <SlidersHorizontal className="h-3 w-3" />
+                <span>
+                  Lists ({urlWatchlist.length + urlWhitelist.length})
+                </span>
+              </button>
+            </div>
+
+            {/* Category Filter Pills + Persisted Hide Safe Toggle */}
+            <div className="mb-2.5 flex flex-wrap items-center justify-between gap-1.5">
+              <div className="flex flex-wrap gap-1">
+                {URL_CATEGORY_FILTERS.map((cat) => {
+                  const count = urlCategoryCounts[cat.id] ?? 0;
+                  const active = urlCategoryFilter === cat.id;
+                  return (
+                    <button
+                      key={cat.id}
+                      type="button"
+                      onClick={() => setUrlCategoryFilter(cat.id)}
+                      className={`rounded px-1.5 py-0.5 font-mono text-[10px] font-semibold transition ${
+                        active
+                          ? "bg-sky-600 text-white"
+                          : cat.id === "threat" && count > 0
+                            ? "border border-red-700/80 bg-red-950/70 text-red-200 hover:bg-red-900"
+                            : "border border-slate-700 bg-slate-800/80 text-slate-400 hover:text-slate-200"
+                      }`}
+                    >
+                      {cat.label} {count}
+                    </button>
+                  );
+                })}
+              </div>
+
+              <label
+                className="flex cursor-pointer items-center gap-1 text-[10px] font-medium text-slate-400 select-none hover:text-slate-200"
+                title="Hide XML namespaces, localhost, boilerplate, and whitelisted URLs when viewing All"
+              >
+                <input
+                  type="checkbox"
+                  checked={hideSafeUrls}
+                  onChange={toggleHideSafeUrls}
+                  className="h-3 w-3 accent-sky-500"
+                />
+                <span>Hide Safe</span>
+              </label>
+            </div>
+
+            {/* Inline Watchlist / Whitelist Manager Drawer */}
+            {listsDrawerOpen && (
+              <div className="mb-3 rounded-lg border border-slate-700 bg-slate-950/90 p-2.5 text-xs">
+                <input
+                  ref={listsFileInputRef}
+                  type="file"
+                  accept=".json,.txt"
+                  className="hidden"
+                  onChange={handleImportListsFile}
+                />
+
+                <div className="mb-2 flex items-center justify-between gap-2">
+                  <div className="inline-flex overflow-hidden rounded border border-slate-700 bg-slate-900 font-mono text-[10px] font-semibold">
+                    <button
+                      type="button"
+                      onClick={() => setActiveListTab("watchlist")}
+                      className={`px-2 py-1 transition ${
+                        activeListTab === "watchlist"
+                          ? "bg-red-700 text-white"
+                          : "text-slate-400 hover:text-slate-200"
+                      }`}
+                    >
+                      Watchlist ({urlWatchlist.length})
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => setActiveListTab("whitelist")}
+                      className={`border-l border-slate-700 px-2 py-1 transition ${
+                        activeListTab === "whitelist"
+                          ? "bg-emerald-700 text-white"
+                          : "text-slate-400 hover:text-slate-200"
+                      }`}
+                    >
+                      Whitelist ({urlWhitelist.length})
+                    </button>
+                  </div>
+
+                  <div className="flex items-center gap-1">
+                    <button
+                      type="button"
+                      onClick={handleCopyListsJson}
+                      title="Copy both lists as JSON"
+                      className="inline-flex items-center gap-1 rounded border border-slate-700 bg-slate-800 px-1.5 py-0.5 text-[10px] text-slate-300 hover:bg-slate-700"
+                    >
+                      {copiedListsJson ? (
+                        <Check className="h-3 w-3 text-emerald-400" />
+                      ) : (
+                        <Copy className="h-3 w-3" />
+                      )}
+                      <span>{copiedListsJson ? "Copied" : "Copy"}</span>
+                    </button>
+                    <button
+                      type="button"
+                      onClick={handleExportListsJson}
+                      title="Export charlotte-url-lists.json"
+                      className="inline-flex items-center gap-1 rounded border border-slate-700 bg-slate-800 px-1.5 py-0.5 text-[10px] text-slate-300 hover:bg-slate-700"
+                    >
+                      <Download className="h-3 w-3" />
+                      <span>Export</span>
+                    </button>
+                    <button
+                      type="button"
+                      disabled={activeListItems.length === 0}
+                      onClick={() => clearDomainList(activeListTab)}
+                      title={`Clear all ${activeListTab} rules`}
+                      className="inline-flex items-center gap-0.5 rounded border border-slate-700 bg-slate-800 px-1.5 py-0.5 text-[10px] text-red-300 hover:bg-red-950/70 disabled:cursor-not-allowed disabled:opacity-40"
+                    >
+                      <Trash2 className="h-3 w-3" />
+                      <span>Clear</span>
+                    </button>
+                  </div>
+                </div>
+
+                {/* Add Single Rule */}
+                <form onSubmit={handleAddSingleRule} className="mb-2 flex gap-1.5">
+                  <input
+                    type="text"
+                    value={newRuleDraft}
+                    onChange={(e) => setNewRuleDraft(e.target.value)}
+                    placeholder={
+                      activeListTab === "watchlist"
+                        ? "Add domain, path, or keyword (e.g. evil.com)..."
+                        : "Add trusted domain (e.g. googleapis.com)..."
+                    }
+                    className="min-w-0 flex-1 rounded border border-slate-700 bg-slate-900 px-2 py-1 font-mono text-[11px] text-slate-200 placeholder-slate-500 outline-none focus:border-sky-500"
+                  />
+                  <button
+                    type="submit"
+                    disabled={!newRuleDraft.trim()}
+                    className="inline-flex shrink-0 items-center gap-1 rounded bg-sky-600 px-2 py-1 text-[11px] font-semibold text-white hover:bg-sky-500 disabled:cursor-not-allowed disabled:opacity-40"
+                  >
+                    <Plus className="h-3 w-3" />
+                    <span>Add</span>
+                  </button>
+                </form>
+
+                {/* Active Rule Chips */}
+                <div className="mb-2.5 flex max-h-24 flex-wrap gap-1 overflow-y-auto rounded border border-slate-800 bg-slate-900/80 p-1.5">
+                  {activeListItems.length === 0 ? (
+                    <span className="font-mono text-[10px] text-slate-500">
+                      No {activeListTab} rules configured.
+                    </span>
+                  ) : (
+                    activeListItems.map((rule) => (
+                      <span
+                        key={rule}
+                        className={`inline-flex items-center gap-1 rounded border px-1.5 py-0.5 font-mono text-[10px] ${
+                          activeListTab === "watchlist"
+                            ? "border-red-800 bg-red-950/80 text-red-200"
+                            : "border-emerald-800 bg-emerald-950/80 text-emerald-200"
+                        }`}
+                      >
+                        <span>{rule}</span>
+                        <button
+                          type="button"
+                          onClick={() =>
+                            activeListTab === "watchlist"
+                              ? removeWatchlistRule(rule)
+                              : removeWhitelistRule(rule)
+                          }
+                          className="rounded hover:text-white"
+                          title={`Remove ${rule}`}
+                        >
+                          <X className="h-2.5 w-2.5" />
+                        </button>
+                      </span>
+                    ))
+                  )}
+                </div>
+
+                {/* Bulk Paste / File Import */}
+                <div className="border-t border-slate-800 pt-2">
+                  <div className="mb-1 flex items-center justify-between">
+                    <span className="text-[10px] font-semibold tracking-wider text-slate-400 uppercase">
+                      Import JSON ({`{watchlist, whitelist}`}) or Plain Text
+                    </span>
+                    <button
+                      type="button"
+                      onClick={() => listsFileInputRef.current?.click()}
+                      className="inline-flex items-center gap-1 text-[10px] text-sky-400 hover:underline"
+                    >
+                      <Upload className="h-3 w-3" />
+                      <span>Load .json / .txt</span>
+                    </button>
+                  </div>
+
+                  <textarea
+                    rows={2}
+                    value={importDraft}
+                    onChange={(e) => setImportDraft(e.target.value)}
+                    placeholder='{"watchlist":["bad.com"],"whitelist":["trusted.com"]} or newline/comma domains...'
+                    className="w-full rounded border border-slate-700 bg-slate-900 p-1.5 font-mono text-[10px] text-slate-200 placeholder-slate-500 outline-none focus:border-sky-500"
+                  />
+
+                  <div className="mt-1.5 flex items-center justify-between gap-2">
+                    <span className="truncate font-mono text-[10px] text-sky-300">
+                      {listsNotice || ""}
+                    </span>
+                    <div className="flex shrink-0 gap-1.5">
+                      <button
+                        type="button"
+                        disabled={!importDraft.trim()}
+                        onClick={() => handleImportListsText("merge")}
+                        className="rounded border border-sky-700 bg-sky-950 px-2 py-0.5 text-[10px] font-semibold text-sky-200 hover:bg-sky-900 disabled:cursor-not-allowed disabled:opacity-40"
+                      >
+                        Merge
+                      </button>
+                      <button
+                        type="button"
+                        disabled={!importDraft.trim()}
+                        onClick={() => handleImportListsText("replace")}
+                        className="rounded border border-amber-700 bg-amber-950 px-2 py-0.5 text-[10px] font-semibold text-amber-200 hover:bg-amber-900 disabled:cursor-not-allowed disabled:opacity-40"
+                      >
+                        Replace
+                      </button>
+                    </div>
+                  </div>
+                </div>
+              </div>
             )}
 
-            {filteredUrls.length === 0 && filteredCssUrls.length === 0 ? (
+            {/* Classified URL Cards */}
+            {visibleClassifiedUrls.length === 0 ? (
               <div className="rounded-lg border border-slate-800 bg-slate-950/60 p-4 text-center text-xs text-slate-500">
                 {totalUrlCount === 0
                   ? "No external HTTP(S) or WebSocket URLs extracted."
-                  : `No URLs match "${urlFilter}".`}
+                  : hideSafeUrls && urlCategoryFilter === "all" && urlCategoryCounts.safe > 0
+                    ? `All ${urlCategoryCounts.safe} matching URL(s) are marked Safe (uncheck Hide Safe to inspect).`
+                    : "No URLs match the current filter."}
               </div>
             ) : (
-              <>
-                {filteredUrls.length > 0 && (
-                  <div className="mb-3">
-                    <div className="mb-1.5 font-mono text-[10px] font-bold tracking-wider text-slate-400 uppercase">
-                      Script &amp; Code URLs ({filteredUrls.length})
-                    </div>
-                    {filteredUrls.map((item, idx) => (
-                      <button
-                        key={`js-${item.file}:${item.line}:${idx}`}
-                        type="button"
-                        onClick={() => jumpToLocation(item.file, item.line)}
-                        className="mb-2 block w-full rounded-md border border-slate-800 bg-slate-900 p-2 text-left transition hover:border-sky-500 hover:bg-slate-800/80"
-                      >
-                        <div className="font-mono text-[11px] break-all text-sky-300">
-                          {item.url}
-                        </div>
-                        <div className="mt-1 flex items-center justify-between gap-2 font-mono text-[10px] text-slate-400">
-                          <span className="truncate">
-                            {item.file}:{item.line}
-                          </span>
-                          <span
-                            className={`shrink-0 rounded px-1 py-0.5 text-[9px] font-bold ${
-                              CTX_PILL[item.context] || CTX_PILL.UNKNOWN
-                            }`}
-                          >
-                            {item.context}
-                          </span>
-                        </div>
-                      </button>
-                    ))}
-                  </div>
-                )}
+              visibleClassifiedUrls.map((item, idx) => {
+                const cls = item.classification;
+                const isThreat = cls.category === "threat";
+                const cardKey = `${item.source}:${item.file}:${item.line}:${idx}`;
+                const isCopied = copiedUrlKey === cardKey;
+                const targetRule = cls.hostname || item.url;
+                const matchedRule = extractMatchedRuleFromReason(cls.reason, targetRule);
 
-                {filteredCssUrls.length > 0 && (
-                  <div>
-                    <div className="mb-1.5 font-mono text-[10px] font-bold tracking-wider text-cyan-400 uppercase">
-                      CSS-Sourced External URLs ({filteredCssUrls.length})
+                return (
+                  <article
+                    key={cardKey}
+                    className={`mb-2 rounded-md border border-l-4 bg-slate-900 p-2 ${
+                      URL_CATEGORY_CARD_BORDER[cls.category] || URL_CATEGORY_CARD_BORDER.other
+                    }`}
+                  >
+                    {/* Badges Row */}
+                    <div className="mb-1 flex flex-wrap items-center gap-1">
+                      <span
+                        title={cls.reason}
+                        className={`rounded border px-1.5 py-0.5 font-mono text-[9px] font-bold uppercase ${
+                          URL_CATEGORY_BADGE[cls.category] || URL_CATEGORY_BADGE.other
+                        }`}
+                      >
+                        {cls.label}
+                      </span>
+
+                      {item.source === "css" && (
+                        <span className="rounded border border-cyan-800 bg-cyan-950 px-1 py-0.5 font-mono text-[9px] font-bold text-cyan-200">
+                          CSS
+                        </span>
+                      )}
+
+                      <span className="ml-auto font-mono text-[9px] text-slate-500">
+                        {isThreat && isCopied ? "Copied safely!" : ""}
+                      </span>
                     </div>
-                    {filteredCssUrls.map((item, idx) => (
+
+                    {/* URL Display: Threat URLs click-to-copy safely; others click-to-jump */}
+                    <button
+                      type="button"
+                      onClick={() => {
+                        if (isThreat) {
+                          handleCopyUrl(item.url, cardKey);
+                        } else {
+                          jumpToLocation(item.file, item.line);
+                        }
+                      }}
+                      title={
+                        isThreat
+                          ? `Threat URL (${cls.reason}) — click to copy safely without opening`
+                          : `${cls.reason} — click to jump to ${item.file}:${item.line}`
+                      }
+                      className="block w-full text-left font-mono text-[11px] leading-snug hover:underline"
+                    >
+                      <FormattedUrlDisplay url={item.url} isThreat={isThreat} />
+                    </button>
+
+                    {/* Location Jump + Quick Actions Row */}
+                    <div className="mt-1.5 flex flex-wrap items-center justify-between gap-1.5 border-t border-slate-800/80 pt-1.5">
                       <button
-                        key={`css-${item.file}:${item.line}:${idx}`}
                         type="button"
                         onClick={() => jumpToLocation(item.file, item.line)}
-                        className="mb-2 block w-full rounded-md border border-cyan-950/90 bg-slate-900 p-2 text-left transition hover:border-cyan-500 hover:bg-slate-800/80"
+                        className="inline-flex min-w-0 flex-1 items-center gap-1 truncate font-mono text-[10px] text-slate-400 hover:text-sky-300"
+                        title={`Jump to ${item.file}:${item.line}`}
                       >
-                        <div className="font-mono text-[11px] break-all text-cyan-300">
-                          {item.url}
-                        </div>
-                        <div className="mt-1 flex items-center justify-between gap-2 font-mono text-[10px] text-slate-400">
-                          <span className="truncate">
-                            {item.file}:{item.line}
-                          </span>
-                          <span className="shrink-0 rounded border border-cyan-800 bg-cyan-950 px-1 py-0.5 text-[9px] font-bold text-cyan-200">
-                            CSS
-                          </span>
-                        </div>
+                        <FileCode className="h-3 w-3 shrink-0" />
+                        <span className="truncate">
+                          {item.file}:{item.line}
+                        </span>
+                        <span
+                          className={`ml-1 shrink-0 rounded px-1 py-0.5 text-[8px] font-bold ${
+                            CTX_PILL[item.context] || CTX_PILL.UNKNOWN
+                          }`}
+                        >
+                          {item.context}
+                        </span>
                       </button>
-                    ))}
-                  </div>
-                )}
-              </>
+
+                      <div className="flex shrink-0 items-center gap-1">
+                        <button
+                          type="button"
+                          onClick={() => handleCopyUrl(item.url, cardKey)}
+                          title="Copy URL to clipboard"
+                          className="inline-flex items-center gap-0.5 rounded border border-slate-700 bg-slate-800 px-1.5 py-0.5 font-mono text-[9px] text-slate-300 hover:bg-slate-700"
+                        >
+                          {isCopied ? (
+                            <Check className="h-2.5 w-2.5 text-emerald-400" />
+                          ) : (
+                            <Copy className="h-2.5 w-2.5" />
+                          )}
+                          <span>{isCopied ? "Copied" : "Copy"}</span>
+                        </button>
+
+                        {cls.isWatchlist ? (
+                          <button
+                            type="button"
+                            onClick={() => removeWatchlistRule(matchedRule)}
+                            title={`Remove "${matchedRule}" from Watchlist`}
+                            className="inline-flex items-center gap-0.5 rounded border border-red-700 bg-red-950/90 px-1.5 py-0.5 font-mono text-[9px] font-semibold text-red-200 hover:bg-red-900"
+                          >
+                            <Ban className="h-2.5 w-2.5" />
+                            <span>Unblock</span>
+                          </button>
+                        ) : (
+                          <button
+                            type="button"
+                            onClick={() => addWatchlistRule(targetRule)}
+                            title={`Add "${targetRule}" to Watchlist`}
+                            className="inline-flex items-center gap-0.5 rounded border border-slate-700 bg-slate-800 px-1.5 py-0.5 font-mono text-[9px] text-red-300 hover:border-red-700 hover:bg-red-950/70"
+                          >
+                            <Ban className="h-2.5 w-2.5" />
+                            <span>Block</span>
+                          </button>
+                        )}
+
+                        {cls.isWhitelist ? (
+                          <button
+                            type="button"
+                            onClick={() => removeWhitelistRule(matchedRule)}
+                            title={`Remove "${matchedRule}" from Whitelist`}
+                            className="inline-flex items-center gap-0.5 rounded border border-emerald-700 bg-emerald-950/90 px-1.5 py-0.5 font-mono text-[9px] font-semibold text-emerald-200 hover:bg-emerald-900"
+                          >
+                            <ShieldCheck className="h-2.5 w-2.5" />
+                            <span>Unallow</span>
+                          </button>
+                        ) : (
+                          <button
+                            type="button"
+                            onClick={() => addWhitelistRule(targetRule)}
+                            title={`Add "${targetRule}" to Whitelist`}
+                            className="inline-flex items-center gap-0.5 rounded border border-slate-700 bg-slate-800 px-1.5 py-0.5 font-mono text-[9px] text-emerald-300 hover:border-emerald-700 hover:bg-emerald-950/70"
+                          >
+                            <ShieldCheck className="h-2.5 w-2.5" />
+                            <span>Allow</span>
+                          </button>
+                        )}
+                      </div>
+                    </div>
+                  </article>
+                );
+              })
             )}
           </div>
         )}
 
         {rightTab === "search" && (
           <div>
+            {/* Active Permission Audit Context Banner */}
+            {activePermissionAudit && (
+              <div className="mb-2.5 rounded-md border border-sky-800/90 bg-sky-950/50 p-2 text-[11px] text-sky-100">
+                <div className="flex items-start justify-between gap-2">
+                  <div>
+                    <div className="font-mono font-bold text-sky-200">
+                      Permission Audit: {activePermissionAudit.permission}
+                    </div>
+                    {activePermissionAudit.isImplicit && activePermissionAudit.implicitReason && (
+                      <p className="mt-0.5 text-[10px] leading-snug text-amber-200">
+                        {activePermissionAudit.implicitReason}
+                      </p>
+                    )}
+                    {activePermissionAudit.includesDnrStatic && dnrSummary?.totalRules > 0 && (
+                      <p className="mt-0.5 text-[10px] text-sky-300/90">
+                        Also backed by {dnrSummary.totalRules} static DNR JSON rule(s).
+                      </p>
+                    )}
+                  </div>
+                  <button
+                    type="button"
+                    onClick={clearPermissionAudit}
+                    className="shrink-0 rounded p-0.5 text-sky-300 hover:bg-sky-900/70 hover:text-white"
+                    title="Dismiss Permission Audit banner"
+                  >
+                    <X className="h-3.5 w-3.5" />
+                  </button>
+                </div>
+
+                {activePermissionAudit.regexPattern && globalSearchOptions.scope !== "all" && (
+                  <button
+                    type="button"
+                    onClick={() => auditPermission(activePermissionAudit.permission, "all")}
+                    className="mt-1.5 rounded border border-sky-600 bg-sky-900/70 px-2 py-0.5 font-mono text-[10px] font-semibold text-sky-100 hover:bg-sky-800"
+                  >
+                    Search All Files (incl. Vendor)
+                  </button>
+                )}
+              </div>
+            )}
+
             <form onSubmit={handleGlobalSearchSubmit} className="mb-2.5 flex flex-col gap-1.5">
               <div className="relative">
                 <Search className="pointer-events-none absolute top-1/2 left-2.5 h-3.5 w-3.5 -translate-y-1/2 text-slate-500" />
@@ -893,42 +1596,66 @@ export default function TriagePanel() {
             {!isSearching && !globalSearchError && !globalSearchResults && (
               <div className="rounded-lg border border-slate-800 bg-slate-950/60 p-4 text-center text-xs text-slate-500">
                 Enter a literal string or regex to search across canonical file contents inside
-                the Web Worker.
+                the Web Worker, or click any manifest permission pill above.
               </div>
             )}
 
             {!isSearching && globalSearchResults && (
               <div>
-                <div className="mb-2 flex flex-wrap items-center justify-between gap-1 font-mono text-[10px] text-slate-400">
+                <div className="mb-2 flex flex-wrap items-center justify-between gap-1.5 font-mono text-[10px] text-slate-400">
                   <span>
                     {globalSearchResults.totalMatches}
-                    {globalSearchResults.truncated ? "+" : ""} match
+                    {globalSearchResults.hasCappedFileCounts ? "+" : ""} match
                     {globalSearchResults.totalMatches === 1 ? "" : "es"} in{" "}
                     {globalSearchResults.matchedFileCount} file
                     {globalSearchResults.matchedFileCount === 1 ? "" : "s"} (
                     {globalSearchResults.scannedFileCount} scanned ·{" "}
                     {globalSearchResults.durationMs}ms)
                   </span>
-                  {globalSearchResults.truncated && (
-                    <span className="rounded border border-amber-700/80 bg-amber-950/80 px-1.5 py-0.5 font-bold text-amber-200">
-                      500 match cap
-                    </span>
+
+                  {searchGroups.length > 0 && (
+                    <button
+                      type="button"
+                      onClick={toggleCollapseAllSearch}
+                      className="rounded border border-slate-700 bg-slate-800 px-1.5 py-0.5 font-mono text-[10px] text-slate-300 hover:bg-slate-700 hover:text-white"
+                    >
+                      {allSearchGroupsCollapsed ? "Expand All" : "Collapse All"}
+                    </button>
                   )}
                 </div>
 
-                {globalSearchResults.groups.length === 0 ? (
+                {searchGroups.length === 0 ? (
                   <div className="rounded-lg border border-slate-800 bg-slate-950/60 p-4 text-center text-xs text-slate-500">
                     No matches for &ldquo;{globalSearchResults.query}&rdquo;.
                   </div>
                 ) : (
-                  globalSearchResults.groups.map((group) => {
+                  searchGroups.map((group) => {
                     const primaryCtx = group.contexts?.[0] ?? "UNKNOWN";
+                    const isCollapsed = collapsedSearchFiles.has(group.file);
+                    const collapseLongHits =
+                      globalSearchResults.matchedFileCount > 4 &&
+                      !expandedHitFiles.has(group.file) &&
+                      group.hits.length > INITIAL_HITS_WHEN_MANY_FILES;
+                    const visibleHits = collapseLongHits
+                      ? group.hits.slice(0, INITIAL_HITS_WHEN_MANY_FILES)
+                      : group.hits;
+                    const hiddenStoredHits = group.hits.length - visibleHits.length;
+
                     return (
                       <div
                         key={group.file}
                         className="mb-2.5 overflow-hidden rounded-md border border-slate-800 bg-slate-900"
                       >
-                        <div className="flex items-center justify-between gap-2 border-b border-slate-800 bg-slate-950/70 px-2.5 py-1.5">
+                        <button
+                          type="button"
+                          onClick={() => toggleSingleSearchGroup(group.file)}
+                          className="flex w-full items-center justify-between gap-1.5 border-b border-slate-800 bg-slate-950/70 px-2 py-1.5 text-left hover:bg-slate-900"
+                        >
+                          {isCollapsed ? (
+                            <ChevronRight className="h-3.5 w-3.5 shrink-0 text-slate-500" />
+                          ) : (
+                            <ChevronDown className="h-3.5 w-3.5 shrink-0 text-slate-400" />
+                          )}
                           <span
                             className="min-w-0 flex-1 truncate font-mono text-[11px] font-semibold text-slate-200"
                             title={group.file}
@@ -944,33 +1671,77 @@ export default function TriagePanel() {
                               {primaryCtx}
                             </span>
                           )}
-                          <span className="shrink-0 font-mono text-[10px] text-slate-400">
-                            {group.hits.length}
-                            {group.truncatedInFile ? "+" : ""}
+                          <span
+                            title={
+                              group.countCapped
+                                ? "200+ matches in this file (counting capped for speed)"
+                                : `${group.totalInFile} match(es) in this file`
+                            }
+                            className="shrink-0 rounded bg-slate-800 px-1.5 py-0.5 font-mono text-[10px] font-semibold text-sky-300"
+                          >
+                            {group.totalInFile}
+                            {group.countCapped ? "+" : ""}
                           </span>
-                        </div>
+                        </button>
 
-                        <div className="divide-y divide-slate-800/70">
-                          {group.hits.map((hit, idx) => (
-                            <button
-                              key={`${group.file}:${hit.line}:${hit.column}:${idx}`}
-                              type="button"
-                              onClick={() => jumpToLocation(group.file, hit.line)}
-                              className="flex w-full items-start gap-2 px-2.5 py-1.5 text-left font-mono text-[11px] text-slate-300 transition hover:bg-sky-950/40"
-                            >
-                              <span className="w-10 shrink-0 text-[10px] font-semibold text-sky-400">
-                                L{hit.line}
-                              </span>
-                              <span className="min-w-0 flex-1 break-all text-[11px] leading-snug">
-                                <HighlightedPreview
-                                  preview={hit.preview}
-                                  matchStart={hit.matchStart}
-                                  matchEnd={hit.matchEnd}
-                                />
-                              </span>
-                            </button>
-                          ))}
-                        </div>
+                        {!isCollapsed && (
+                          <div className="divide-y divide-slate-800/70">
+                            {group.hits.length === 0 ? (
+                              <button
+                                type="button"
+                                onClick={() =>
+                                  jumpToLocation(group.file, group.firstMatchLine || 1)
+                                }
+                                className="flex w-full items-center justify-between gap-2 px-2.5 py-2 text-left font-mono text-[11px] text-sky-300 hover:bg-sky-950/40"
+                              >
+                                <span>
+                                  Open at L{group.firstMatchLine || 1} ({group.totalInFile}
+                                  {group.countCapped ? "+" : ""} matches; preview cap reached)
+                                </span>
+                                <span className="text-[10px] text-slate-400">Jump &rarr;</span>
+                              </button>
+                            ) : (
+                              <>
+                                {visibleHits.map((hit, idx) => (
+                                  <button
+                                    key={`${group.file}:${hit.line}:${hit.column}:${idx}`}
+                                    type="button"
+                                    onClick={() => jumpToLocation(group.file, hit.line)}
+                                    className="flex w-full items-start gap-2 px-2.5 py-1.5 text-left font-mono text-[11px] text-slate-300 transition hover:bg-sky-950/40"
+                                  >
+                                    <span className="w-10 shrink-0 text-[10px] font-semibold text-sky-400">
+                                      L{hit.line}
+                                    </span>
+                                    <span className="min-w-0 flex-1 break-all text-[11px] leading-snug">
+                                      <HighlightedPreview
+                                        preview={hit.preview}
+                                        matchStart={hit.matchStart}
+                                        matchEnd={hit.matchEnd}
+                                      />
+                                    </span>
+                                  </button>
+                                ))}
+
+                                {hiddenStoredHits > 0 && (
+                                  <button
+                                    type="button"
+                                    onClick={() => expandAllHitsInFile(group.file)}
+                                    className="w-full bg-slate-950/60 px-2.5 py-1.5 text-center font-mono text-[10px] font-semibold text-sky-400 hover:bg-slate-800 hover:text-sky-200"
+                                  >
+                                    Show {hiddenStoredHits} more in this file
+                                  </button>
+                                )}
+
+                                {!collapseLongHits && group.totalInFile > group.hits.length && (
+                                  <div className="bg-slate-950/50 px-2.5 py-1 text-center font-mono text-[10px] text-slate-500">
+                                    Showing {group.hits.length} of {group.totalInFile}
+                                    {group.countCapped ? "+" : ""} matches — open file and press Ctrl+F for all
+                                  </div>
+                                )}
+                              </>
+                            )}
+                          </div>
+                        )}
                       </div>
                     );
                   })

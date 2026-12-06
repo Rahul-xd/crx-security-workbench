@@ -3,18 +3,26 @@ node_modules/
 dist/
 dist-offline/
 .vite/
-*.log
+*.local
 
-# Offline release artifact if tested locally
-crx-workbench-offline.html
+# Environment files
+.env
+.env.*
 
-# Prevent accidental commit of test extensions & exported review bundles
+# Extension review samples & exported bundles
 *.crx
 *.zip
 *_gemini_bundle.txt
+*_gemini_bundle_*.txt
 
-# Environment & OS files
-.env
-.env.*
+# Standalone offline release artifacts
+crx-workbench-offline.html
+charlotte-offline.html
+
+# OS & editor files
 .DS_Store
 Thumbs.db
+.vscode/*
+!.vscode/extensions.json
+.idea/
+*.log

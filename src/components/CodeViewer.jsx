@@ -603,24 +603,24 @@ function summarizeDeobfuscation(stats) {
   let total = 0;
 
   const entries = [
-    ["concats", stats.foldedConcats ?? 0],
-    ["escapes", stats.decodedEscapes ?? 0],
-    ["atob", stats.decodedAtob ?? 0],
-    ["fromCharCode", stats.decodedCharCode ?? 0],
-    ["props", stats.unwrappedProps ?? 0],
+    [stats.decodedEscapes ?? 0, "hex/unicode escape", "hex/unicode escapes"],
+    [stats.foldedConcats ?? 0, "string concat", "string concats"],
+    [stats.decodedAtob ?? 0, "atob() call", "atob() calls"],
+    [stats.decodedCharCode ?? 0, "fromCharCode() call", "fromCharCode() calls"],
+    [stats.unwrappedProps ?? 0, "bracket prop", "bracket props"],
   ];
 
-  for (const [label, count] of entries) {
+  for (const [count, singular, plural] of entries) {
     if (count > 0) {
       total += count;
-      parts.push(`${label}: ${count}`);
+      parts.push(`${count} ${count === 1 ? singular : plural}`);
     }
   }
 
   if (total === 0) return null;
   return {
     total,
-    tooltip: `Static AST deobfuscation decoded ${total} expressions (${parts.join(", ")})`,
+    tooltip: `${total} decoded: ${parts.join(", ")}`,
   };
 }
 
@@ -904,9 +904,10 @@ export default function CodeViewer() {
       isJs &&
       !isSkippedTier3Js &&
       activeFile.normalizationMode !== "ast-astring" &&
-      (activeFile.normalizationMode === "light-format" ||
-        activeFile.formatTier === "1A" ||
-        activeFile.formatTier === "1B" ||
+      (activeFile.isMinified ||
+        activeFile.isObfuscated ||
+        activeFile.highEntropy ||
+        activeFile.normalizationMode === "light-format" ||
         activeFile.forceScanned)
   );
 
