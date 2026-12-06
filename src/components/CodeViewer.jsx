@@ -21,10 +21,16 @@ import {
 import { bracketMatching, foldGutter, foldKeymap } from "@codemirror/language";
 import { defaultKeymap } from "@codemirror/commands";
 import {
+  SearchQuery,
+  closeSearchPanel,
+  findNext,
+  findPrevious,
+  getSearchQuery,
   highlightSelectionMatches,
   openSearchPanel,
   search,
   searchKeymap,
+  setSearchQuery,
 } from "@codemirror/search";
 import { oneDark } from "@codemirror/theme-one-dark";
 import { javascript } from "@codemirror/lang-javascript";
@@ -45,12 +51,50 @@ import {
   ScanSearch,
   Loader2,
   X,
+  ChevronDown,
+  ChevronUp,
+  ChevronLeft,
+  ChevronRight,
+  Flame,
 } from "lucide-react";
 import { hasUltraLongLine } from "../engine/astNormalizer.js";
 import { useWorkbenchStore } from "../store/useWorkbenchStore.js";
 
 const JS_EXT_RE = /\.(js|mjs|cjs)$/i;
 const FORMATTABLE_NON_JS_RE = /\.(json|html?|css)$/i;
+const SEARCH_COUNT_DEBOUNCE_THRESHOLD = 100_000;
+const SEARCH_COUNT_DEBOUNCE_MS = 120;
+const SEARCH_COUNT_CAP = 1000;
+
+const SINK_CATEGORY_ORDER = ["RHC/EVAL", "CHROME_API", "NETWORK", "DOM", "BRIDGE"];
+
+const SINK_CATEGORY_META = {
+  "RHC/EVAL": {
+    label: "RHC / Dynamic Exec",
+    badge: "border-red-800 bg-red-950/90 text-red-200",
+    row: "border-red-900/60 hover:border-red-600/80 hover:bg-red-950/40",
+  },
+  CHROME_API: {
+    label: "Privileged Chrome APIs",
+    badge: "border-orange-800 bg-orange-950/90 text-orange-200",
+    row: "border-orange-900/60 hover:border-orange-600/80 hover:bg-orange-950/35",
+  },
+  NETWORK: {
+    label: "Network & Exfiltration",
+    badge: "border-amber-800 bg-amber-950/90 text-amber-200",
+    row: "border-amber-900/60 hover:border-amber-600/80 hover:bg-amber-950/35",
+  },
+  DOM: {
+    label: "DOM / Cookies / Clipboard",
+    badge: "border-yellow-800 bg-yellow-950/90 text-yellow-200",
+    row: "border-yellow-900/60 hover:border-yellow-600/80 hover:bg-yellow-950/35",
+  },
+  BRIDGE: {
+    label: "Cross-Context Bridges",
+    badge: "border-sky-800 bg-sky-950/90 text-sky-200",
+    row: "border-sky-900/60 hover:border-sky-600/80 hover:bg-sky-950/35",
+  },
+};
 
 const setHighlightsEffect = StateEffect.define();
 const wrapCompartment = new Compartment();
@@ -80,6 +124,266 @@ async function copyTextSafe(text) {
   }
   document.body.removeChild(textarea);
   return ok;
+}
+
+/**
+ * Custom CodeMirror 6 dark search panel built purely with document.createElement (zero innerHTML).
+ * Features live matchIndex / totalMatches counter debounced 120 ms on docs > 100 KB and capped at 1000+.
+ */
+function createCustomSearchPanel(view) {
+  let queryState = getSearchQuery(view.state);
+  let caseSensitive = Boolean(queryState.caseSensitive);
+  let regexp = Boolean(queryState.regexp);
+  let wholeWord = Boolean(queryState.wholeWord);
+  let countTimerId = null;
+
+  const dom = document.createElement("div");
+  dom.className =
+    "flex flex-wrap items-center gap-1.5 border-b border-slate-800 bg-slate-900 px-3 py-1.5 text-xs text-slate-200";
+
+  const input = document.createElement("input");
+  input.type = "text";
+  input.value = queryState.search || "";
+  input.placeholder = "Find in file (Enter = next, Shift+Enter = prev)...";
+  input.setAttribute("aria-label", "Find in file");
+  input.setAttribute("main-field", "true");
+  input.className =
+    "min-w-[180px] flex-1 max-w-[340px] rounded border border-slate-700 bg-slate-950 px-2 py-1 font-mono text-xs text-slate-100 placeholder-slate-500 outline-none focus:border-sky-500";
+
+  const countBadge = document.createElement("span");
+  countBadge.className =
+    "min-w-[68px] text-center font-mono text-[11px] text-slate-400";
+  countBadge.textContent = "0 / 0";
+
+  const makeToggleBtn = (label, title) => {
+    const btn = document.createElement("button");
+    btn.type = "button";
+    btn.textContent = label;
+    btn.title = title;
+    btn.className =
+      "rounded border px-1.5 py-0.5 font-mono text-[11px] font-semibold transition";
+    return btn;
+  };
+
+  const makeActionBtn = (label, title) => {
+    const btn = document.createElement("button");
+    btn.type = "button";
+    btn.textContent = label;
+    btn.title = title;
+    btn.className =
+      "rounded border border-slate-700 bg-slate-800 px-2 py-0.5 text-[11px] font-medium text-slate-200 hover:bg-slate-700";
+    return btn;
+  };
+
+  const caseBtn = makeToggleBtn("Aa", "Match Case");
+  const regexBtn = makeToggleBtn(".*", "Regular Expression");
+  const wordBtn = makeToggleBtn("\\b", "Whole Word");
+  const prevBtn = makeActionBtn("Prev", "Previous match (Shift+Enter)");
+  const nextBtn = makeActionBtn("Next", "Next match (Enter)");
+  const closeBtn = makeActionBtn("Esc", "Close search panel (Esc)");
+
+  const applyToggleStyle = (btn, active) => {
+    if (active) {
+      btn.className =
+        "rounded border border-sky-500 bg-sky-600 px-1.5 py-0.5 font-mono text-[11px] font-semibold text-white transition";
+    } else {
+      btn.className =
+        "rounded border border-slate-700 bg-slate-800 px-1.5 py-0.5 font-mono text-[11px] font-semibold text-slate-400 hover:bg-slate-700 hover:text-slate-200 transition";
+    }
+  };
+
+  const syncToggleButtons = () => {
+    applyToggleStyle(caseBtn, caseSensitive);
+    applyToggleStyle(regexBtn, regexp);
+    applyToggleStyle(wordBtn, wholeWord);
+  };
+
+  const computeMatchCount = () => {
+    const state = view.state;
+    const currentQuery = getSearchQuery(state);
+
+    if (!currentQuery.search) {
+      input.classList.remove("border-red-500");
+      countBadge.className =
+        "min-w-[68px] text-center font-mono text-[11px] text-slate-500";
+      countBadge.textContent = "0 / 0";
+      return;
+    }
+
+    if (!currentQuery.valid) {
+      input.classList.add("border-red-500");
+      countBadge.className =
+        "min-w-[84px] text-center font-mono text-[11px] font-semibold text-red-400";
+      countBadge.textContent = "Invalid regex";
+      return;
+    }
+
+    input.classList.remove("border-red-500");
+
+    try {
+      const cursor = currentQuery.getCursor(state.doc);
+      const sel = state.selection.main;
+      let count = 0;
+      let activeIndex = 0;
+      let lastFrom = -1;
+      let capped = false;
+
+      while (!cursor.next().done) {
+        count += 1;
+        if (count > SEARCH_COUNT_CAP) {
+          capped = true;
+          break;
+        }
+        const { from, to } = cursor.value;
+        lastFrom = from;
+        if (from === sel.from && to === sel.to) {
+          activeIndex = count;
+        }
+      }
+
+      if (capped) {
+        countBadge.className =
+          "min-w-[76px] text-center font-mono text-[11px] text-amber-300";
+        if (activeIndex > 0) {
+          countBadge.textContent = `${activeIndex} / ${SEARCH_COUNT_CAP}+`;
+        } else if (sel.from > lastFrom) {
+          countBadge.textContent = `>${SEARCH_COUNT_CAP} / ${SEARCH_COUNT_CAP}+`;
+        } else {
+          countBadge.textContent = `0 / ${SEARCH_COUNT_CAP}+`;
+        }
+      } else if (count === 0) {
+        countBadge.className =
+          "min-w-[68px] text-center font-mono text-[11px] text-red-300";
+        countBadge.textContent = "0 / 0";
+      } else {
+        countBadge.className =
+          "min-w-[68px] text-center font-mono text-[11px] text-sky-300";
+        countBadge.textContent = `${activeIndex} / ${count}`;
+      }
+    } catch {
+      countBadge.className =
+        "min-w-[84px] text-center font-mono text-[11px] font-semibold text-red-400";
+      countBadge.textContent = "Invalid regex";
+    }
+  };
+
+  const scheduleMatchCount = () => {
+    if (countTimerId !== null) {
+      clearTimeout(countTimerId);
+      countTimerId = null;
+    }
+    if (view.state.doc.length > SEARCH_COUNT_DEBOUNCE_THRESHOLD) {
+      countTimerId = setTimeout(() => {
+        countTimerId = null;
+        computeMatchCount();
+      }, SEARCH_COUNT_DEBOUNCE_MS);
+    } else {
+      computeMatchCount();
+    }
+  };
+
+  const commitQuery = () => {
+    const next = new SearchQuery({
+      search: input.value,
+      caseSensitive,
+      regexp,
+      wholeWord,
+    });
+    queryState = next;
+    view.dispatch({ effects: setSearchQuery.of(next) });
+    scheduleMatchCount();
+  };
+
+  input.addEventListener("input", commitQuery);
+  input.addEventListener("keydown", (e) => {
+    if (e.key === "Enter") {
+      e.preventDefault();
+      if (e.shiftKey) {
+        findPrevious(view);
+      } else {
+        findNext(view);
+      }
+      scheduleMatchCount();
+    } else if (e.key === "Escape") {
+      e.preventDefault();
+      closeSearchPanel(view);
+      view.focus();
+    }
+  });
+
+  caseBtn.addEventListener("click", () => {
+    caseSensitive = !caseSensitive;
+    syncToggleButtons();
+    commitQuery();
+    input.focus();
+  });
+
+  regexBtn.addEventListener("click", () => {
+    regexp = !regexp;
+    syncToggleButtons();
+    commitQuery();
+    input.focus();
+  });
+
+  wordBtn.addEventListener("click", () => {
+    wholeWord = !wholeWord;
+    syncToggleButtons();
+    commitQuery();
+    input.focus();
+  });
+
+  prevBtn.addEventListener("click", () => {
+    findPrevious(view);
+    scheduleMatchCount();
+  });
+
+  nextBtn.addEventListener("click", () => {
+    findNext(view);
+    scheduleMatchCount();
+  });
+
+  closeBtn.addEventListener("click", () => {
+    closeSearchPanel(view);
+    view.focus();
+  });
+
+  syncToggleButtons();
+  dom.append(input, countBadge, caseBtn, regexBtn, wordBtn, prevBtn, nextBtn, closeBtn);
+
+  return {
+    top: true,
+    dom,
+    mount() {
+      input.focus();
+      input.select();
+      scheduleMatchCount();
+    },
+    update(viewUpdate) {
+      const latestQuery = getSearchQuery(viewUpdate.state);
+      const queryChanged = !latestQuery.eq(queryState);
+
+      if (queryChanged) {
+        queryState = latestQuery;
+        if (input.value !== latestQuery.search) {
+          input.value = latestQuery.search;
+        }
+        caseSensitive = Boolean(latestQuery.caseSensitive);
+        regexp = Boolean(latestQuery.regexp);
+        wholeWord = Boolean(latestQuery.wholeWord);
+        syncToggleButtons();
+      }
+
+      if (queryChanged || viewUpdate.docChanged || viewUpdate.selectionSet) {
+        scheduleMatchCount();
+      }
+    },
+    destroy() {
+      if (countTimerId !== null) {
+        clearTimeout(countTimerId);
+        countTimerId = null;
+      }
+    },
+  };
 }
 
 class SinkGutterMarker extends GutterMarker {
@@ -160,7 +464,6 @@ function collectLineMeta(doc, payload) {
     entry.isJump = true;
   }
 
-  // Strictly ascending line order guarantees valid CodeMirror RangeSet offsets
   const sortedLines = [...byLine.keys()].sort((a, b) => a - b);
   return { byLine, sortedLines };
 }
@@ -278,7 +581,7 @@ function createReadOnlyState(content, filePath, enableWrap) {
       highlightActiveLineGutter(),
       bracketMatching(),
       highlightSelectionMatches(),
-      search({ top: true }),
+      search({ top: true, createPanel: createCustomSearchPanel }),
       keymap.of([...searchKeymap, ...foldKeymap, ...defaultKeymap]),
       wrapCompartment.of(enableWrap ? EditorView.lineWrapping : []),
       lineHighlightField,
@@ -319,6 +622,14 @@ function summarizeDeobfuscation(stats) {
     total,
     tooltip: `Static AST deobfuscation decoded ${total} expressions (${parts.join(", ")})`,
   };
+}
+
+function matchesSinkSeverity(sink, filter) {
+  if (filter === "ALL") return true;
+  if (filter === "CRITICAL/HIGH") {
+    return sink.severity === "CRITICAL" || sink.severity === "HIGH" || sink.category === "RHC/EVAL";
+  }
+  return sink.severity === filter;
 }
 
 function identifyMagicSignature(magicHex, isWasm) {
@@ -461,11 +772,14 @@ export default function CodeViewer() {
   const clearFileActionNotice = useWorkbenchStore((s) => s.clearFileActionNotice);
 
   const [copiedFile, setCopiedFile] = useState(false);
+  const [sinksDrawerOpen, setSinksDrawerOpen] = useState(false);
+  const [sinkSeverityFilter, setSinkSeverityFilter] = useState("ALL");
 
   const editorHostRef = useRef(null);
   const viewRef = useRef(null);
   const loadedDocRef = useRef({ file: null, viewMode: null });
   const lastScrolledNonceRef = useRef(null);
+  const sinkStepCursorRef = useRef({ path: null, index: -1 });
 
   const activeFile = useMemo(() => {
     if (!report || !activePath) return null;
@@ -476,6 +790,57 @@ export default function CodeViewer() {
     if (!report || !activeFile) return [];
     return report.findings.filter((f) => f.file === activeFile.path);
   }, [report, activeFile]);
+
+  const sortedSinks = useMemo(() => {
+    const raw = activeFile?.sinks ?? [];
+    if (raw.length === 0) return [];
+    return [...raw].sort((a, b) => {
+      if (a.line !== b.line) return a.line - b.line;
+      return (a.column ?? 0) - (b.column ?? 0);
+    });
+  }, [activeFile]);
+
+  const filteredSinks = useMemo(
+    () => sortedSinks.filter((s) => matchesSinkSeverity(s, sinkSeverityFilter)),
+    [sortedSinks, sinkSeverityFilter]
+  );
+
+  const groupedSinks = useMemo(() => {
+    const map = new Map();
+    for (const sink of filteredSinks) {
+      const cat = sink.category || "OTHER";
+      if (!map.has(cat)) map.set(cat, []);
+      map.get(cat).push(sink);
+    }
+
+    const ordered = [];
+    for (const cat of SINK_CATEGORY_ORDER) {
+      if (map.has(cat)) {
+        ordered.push({ category: cat, items: map.get(cat) });
+        map.delete(cat);
+      }
+    }
+    for (const [cat, items] of map.entries()) {
+      ordered.push({ category: cat, items });
+    }
+    return ordered;
+  }, [filteredSinks]);
+
+  const sinkSeverityCounts = useMemo(() => {
+    const counts = { ALL: sortedSinks.length, "CRITICAL/HIGH": 0, MEDIUM: 0, INFO: 0 };
+    for (const s of sortedSinks) {
+      if (s.severity === "CRITICAL" || s.severity === "HIGH" || s.category === "RHC/EVAL") {
+        counts["CRITICAL/HIGH"] += 1;
+      } else if (s.severity === "MEDIUM") {
+        counts.MEDIUM += 1;
+      } else {
+        counts.INFO += 1;
+      }
+    }
+    return counts;
+  }, [sortedSinks]);
+
+  const hasCriticalOrHighSink = sinkSeverityCounts["CRITICAL/HIGH"] > 0;
 
   const isOversizedText = Boolean(
     activeFile &&
@@ -527,7 +892,6 @@ export default function CodeViewer() {
   const isAnyFileBusy = busyFilePath !== null;
   const isActiveFileBusy = Boolean(activeFile && busyFilePath === activeFile.path);
 
-  // Determine primary on-demand action button
   const showForceScanBtn = isSkippedTier3Js;
   const showFormatTier2OrNonJsBtn = Boolean(
     showCodeEditor &&
@@ -546,9 +910,61 @@ export default function CodeViewer() {
         activeFile.forceScanned)
   );
 
+  // Reset per-file drawer/copy/cursor state when switching files
   useEffect(() => {
     setCopiedFile(false);
-  }, [activePath, effectiveViewMode]);
+    setSinksDrawerOpen(false);
+    setSinkSeverityFilter("ALL");
+    sinkStepCursorRef.current = { path: activePath, index: -1 };
+  }, [activePath]);
+
+  useEffect(() => {
+    setCopiedFile(false);
+  }, [effectiveViewMode]);
+
+  // Step through active file sinks (wired to drawer Prev/Next buttons and `[` / `]` shortcuts)
+  const stepActiveSink = (delta) => {
+    if (!activeFile || sortedSinks.length === 0) return;
+
+    const list = filteredSinks.length > 0 ? filteredSinks : sortedSinks;
+    const len = list.length;
+    let currentIdx =
+      sinkStepCursorRef.current.path === activeFile.path
+        ? sinkStepCursorRef.current.index
+        : -1;
+
+    if (currentIdx === -1 && jumpTarget && jumpTarget.path === activeFile.path) {
+      currentIdx = list.findIndex((s) => s.line === jumpTarget.line);
+    }
+
+    let nextIdx;
+    if (currentIdx < 0 || currentIdx >= len) {
+      nextIdx = delta >= 0 ? 0 : len - 1;
+    } else {
+      nextIdx = (currentIdx + delta + len) % len;
+    }
+
+    sinkStepCursorRef.current = { path: activeFile.path, index: nextIdx };
+    jumpToLocation(activeFile.path, list[nextIdx].line);
+  };
+
+  // Listen for `[` / `]` sink-stepping and `Esc` close-overlay events from App.jsx
+  useEffect(() => {
+    const onStepSink = (e) => {
+      const delta = e.detail?.delta === -1 ? -1 : 1;
+      stepActiveSink(delta);
+    };
+    const onCloseOverlays = () => {
+      setSinksDrawerOpen(false);
+    };
+
+    window.addEventListener("crx-wb:step-sink", onStepSink);
+    window.addEventListener("crx-wb:close-overlays", onCloseOverlays);
+    return () => {
+      window.removeEventListener("crx-wb:step-sink", onStepSink);
+      window.removeEventListener("crx-wb:close-overlays", onCloseOverlays);
+    };
+  });
 
   // Mount / destroy CodeMirror cleanly under React 19 StrictMode
   useEffect(() => {
@@ -595,6 +1011,16 @@ export default function CodeViewer() {
     );
     const jumpLine = isTargetForFile ? jumpTarget.line : null;
 
+    if (!isTargetForFile) {
+      lastScrolledNonceRef.current = null;
+    }
+
+    const shouldScrollToJump = Boolean(
+      isTargetForFile &&
+        jumpLine !== null &&
+        jumpTarget.nonce !== lastScrolledNonceRef.current
+    );
+
     const effects = [
       wrapCompartment.reconfigure(
         effectiveWordWrap ? EditorView.lineWrapping : []
@@ -610,17 +1036,11 @@ export default function CodeViewer() {
       ),
     ];
 
-    const shouldScrollToJump = Boolean(
-      jumpLine !== null &&
-        jumpTarget &&
-        lastScrolledNonceRef.current !== jumpTarget.nonce
-    );
-
     if (shouldScrollToJump) {
       const safeLine = clampLine(jumpLine, view.state.doc.lines);
       const pos = view.state.doc.line(safeLine).from;
-      effects.push(EditorView.scrollIntoView(pos, { y: "center" }));
       lastScrolledNonceRef.current = jumpTarget.nonce;
+      effects.push(EditorView.scrollIntoView(pos, { y: "center" }));
       view.dispatch({
         selection: { anchor: pos },
         effects,
@@ -657,7 +1077,7 @@ export default function CodeViewer() {
 
   if (!activeFile) {
     return (
-      <section className="flex min-h-0 flex-col items-center justify-center border-r border-slate-800 bg-slate-950 p-6 text-center text-xs text-slate-500">
+      <section className="flex min-h-0 flex-col items-center justify-center bg-slate-950 p-6 text-center text-xs text-slate-500">
         <FileCode className="mb-2 h-8 w-8 text-slate-700" />
         <p>Select any file from the Package Explorer to inspect its source or metadata.</p>
       </section>
@@ -665,7 +1085,7 @@ export default function CodeViewer() {
   }
 
   return (
-    <section className="flex min-h-0 flex-col border-r border-slate-800 bg-slate-950">
+    <section className="flex min-h-0 flex-col bg-slate-950">
       {/* Primary Editor Header Bar */}
       <div className="flex shrink-0 flex-wrap items-center gap-1.5 border-b border-slate-800 bg-slate-900/90 px-3 py-1.5">
         <span
@@ -718,6 +1138,48 @@ export default function CodeViewer() {
               {ctx}
             </span>
           ))}
+
+        {/* Compact Sinks Drawer Trigger Badge */}
+        {showCodeEditor && sortedSinks.length > 0 && (
+          <div className="inline-flex shrink-0 items-center overflow-hidden rounded border border-orange-800/90 bg-orange-950/70">
+            <button
+              type="button"
+              onClick={() => setSinksDrawerOpen((prev) => !prev)}
+              className={`inline-flex items-center gap-1 px-2 py-0.5 font-mono text-[10px] font-bold transition ${
+                sinksDrawerOpen
+                  ? "bg-orange-600 text-slate-950"
+                  : hasCriticalOrHighSink
+                    ? "text-orange-200 hover:bg-orange-900/70"
+                    : "text-amber-200 hover:bg-orange-900/70"
+              }`}
+              title="Toggle category-grouped Sinks drawer"
+            >
+              <Flame className="h-3 w-3" />
+              <span>Sinks: {sortedSinks.length}</span>
+              {sinksDrawerOpen ? (
+                <ChevronUp className="h-3 w-3" />
+              ) : (
+                <ChevronDown className="h-3 w-3" />
+              )}
+            </button>
+            <button
+              type="button"
+              onClick={() => stepActiveSink(-1)}
+              className="border-l border-orange-800/80 px-1 py-0.5 text-orange-200 hover:bg-orange-900/80"
+              title="Previous sink ([)"
+            >
+              <ChevronLeft className="h-3 w-3" />
+            </button>
+            <button
+              type="button"
+              onClick={() => stepActiveSink(1)}
+              className="border-l border-orange-800/80 px-1 py-0.5 text-orange-200 hover:bg-orange-900/80"
+              title="Next sink (])"
+            >
+              <ChevronRight className="h-3 w-3" />
+            </button>
+          </div>
+        )}
 
         {/* Canonical Formatted vs Raw Original Toggle Pill */}
         {hasRawAlternative && (
@@ -773,9 +1235,7 @@ export default function CodeViewer() {
           <button
             type="button"
             disabled={isAnyFileBusy}
-            onClick={() =>
-              normalizeActiveFile(isJs ? "light" : "auto")
-            }
+            onClick={() => normalizeActiveFile(isJs ? "light" : "auto")}
             className="inline-flex shrink-0 items-center gap-1 rounded border border-sky-700 bg-sky-950/90 px-2 py-1 text-[11px] font-semibold text-sky-200 hover:bg-sky-900 disabled:cursor-not-allowed disabled:opacity-50"
             title={
               isJs
@@ -860,6 +1320,107 @@ export default function CodeViewer() {
         )}
       </div>
 
+      {/* Collapsible Category-Grouped Sinks Drawer */}
+      {showCodeEditor && sinksDrawerOpen && sortedSinks.length > 0 && (
+        <div className="shrink-0 border-b border-orange-900/80 bg-slate-900/95">
+          <div className="flex flex-wrap items-center justify-between gap-2 border-b border-slate-800 bg-slate-950/60 px-3 py-1.5">
+            <div className="flex flex-wrap items-center gap-1">
+              {["ALL", "CRITICAL/HIGH", "MEDIUM", "INFO"].map((sev) => (
+                <button
+                  key={sev}
+                  type="button"
+                  onClick={() => setSinkSeverityFilter(sev)}
+                  className={`rounded px-2 py-0.5 font-mono text-[10px] font-semibold transition ${
+                    sinkSeverityFilter === sev
+                      ? "bg-orange-600 text-slate-950"
+                      : "border border-slate-700 bg-slate-800 text-slate-400 hover:text-slate-200"
+                  }`}
+                >
+                  {sev} ({sinkSeverityCounts[sev] ?? 0})
+                </button>
+              ))}
+            </div>
+
+            <div className="flex items-center gap-1.5 text-[10px] text-slate-400">
+              <span className="font-mono">Step: [ / ]</span>
+              <button
+                type="button"
+                onClick={() => setSinksDrawerOpen(false)}
+                className="rounded p-0.5 text-slate-400 hover:bg-slate-800 hover:text-slate-100"
+                title="Close Sinks drawer (Esc)"
+              >
+                <X className="h-3.5 w-3.5" />
+              </button>
+            </div>
+          </div>
+
+          <div className="max-h-56 overflow-auto px-3 py-2">
+            {groupedSinks.length === 0 ? (
+              <div className="py-3 text-center text-xs text-slate-500">
+                No sinks match &ldquo;{sinkSeverityFilter}&rdquo;.
+              </div>
+            ) : (
+              groupedSinks.map(({ category, items }) => {
+                const meta = SINK_CATEGORY_META[category] || {
+                  label: category,
+                  badge: "border-slate-700 bg-slate-800 text-slate-200",
+                  row: "border-slate-800 hover:border-sky-600 hover:bg-slate-800/80",
+                };
+                return (
+                  <div key={category} className="mb-2.5 last:mb-0">
+                    <div className="mb-1 flex items-center gap-2">
+                      <span
+                        className={`rounded border px-1.5 py-0.5 font-mono text-[9px] font-bold ${meta.badge}`}
+                      >
+                        {category}
+                      </span>
+                      <span className="text-[11px] font-semibold text-slate-300">
+                        {meta.label}
+                      </span>
+                      <span className="font-mono text-[10px] text-slate-500">
+                        ({items.length})
+                      </span>
+                    </div>
+
+                    <div className="grid grid-cols-1 gap-1">
+                      {items.map((sink, idx) => (
+                        <button
+                          key={`${category}-${sink.line}-${sink.column}-${idx}`}
+                          type="button"
+                          onClick={() => {
+                            const cursorIdx = filteredSinks.indexOf(sink);
+                            if (cursorIdx !== -1) {
+                              sinkStepCursorRef.current = {
+                                path: activeFile.path,
+                                index: cursorIdx,
+                              };
+                            }
+                            jumpToLocation(activeFile.path, sink.line);
+                          }}
+                          className={`flex w-full items-center gap-2 rounded border bg-slate-950/70 px-2 py-1 text-left font-mono text-[11px] transition ${meta.row}`}
+                        >
+                          <span className="w-12 shrink-0 font-bold text-orange-300">
+                            L{sink.line}
+                          </span>
+                          <span className="shrink-0 font-semibold text-slate-100">
+                            {sink.label}
+                          </span>
+                          {sink.snippet && (
+                            <span className="min-w-0 flex-1 truncate text-[10px] text-slate-400">
+                              {sink.snippet}
+                            </span>
+                          )}
+                        </button>
+                      ))}
+                    </div>
+                  </div>
+                );
+              })
+            )}
+          </div>
+        </div>
+      )}
+
       {/* Raw Mode Notice Banner */}
       {showCodeEditor && effectiveViewMode === "raw" && (
         <div className="flex shrink-0 items-center justify-between gap-2 border-b border-amber-900/80 bg-amber-950/50 px-3 py-1 text-[11px] text-amber-200">
@@ -918,17 +1479,17 @@ export default function CodeViewer() {
             >
               Switch to Formatted
             </button>
-          ) : (isJs || isFormattableNonJs) && (
-            <button
-              type="button"
-              disabled={isAnyFileBusy}
-              onClick={() =>
-                normalizeActiveFile(isJs ? "light" : "auto")
-              }
-              className="shrink-0 rounded bg-orange-600 px-2.5 py-0.5 text-[10px] font-bold text-white hover:bg-orange-500 disabled:cursor-not-allowed disabled:opacity-50"
-            >
-              {isActiveFileBusy ? "Formatting..." : "Format File"}
-            </button>
+          ) : (
+            (isJs || isFormattableNonJs) && (
+              <button
+                type="button"
+                disabled={isAnyFileBusy}
+                onClick={() => normalizeActiveFile(isJs ? "light" : "auto")}
+                className="shrink-0 rounded bg-orange-600 px-2.5 py-0.5 text-[10px] font-bold text-white hover:bg-orange-500 disabled:cursor-not-allowed disabled:opacity-50"
+              >
+                {isActiveFileBusy ? "Formatting..." : "Format File"}
+              </button>
+            )
           )}
         </div>
       )}
@@ -945,31 +1506,6 @@ export default function CodeViewer() {
           >
             <X className="h-3.5 w-3.5" />
           </button>
-        </div>
-      )}
-
-      {/* Sink Jump Strip (to be upgraded to category-grouped drawer in Phase C) */}
-      {showCodeEditor && activeFile.sinks.length > 0 && (
-        <div className="flex shrink-0 items-center gap-1.5 overflow-x-auto border-b border-orange-950/90 bg-orange-950/25 px-3 py-1.5 whitespace-nowrap">
-          <span className="text-[11px] font-bold text-orange-300">
-            Sinks ({activeFile.sinks.length})
-            {effectiveViewMode === "raw" ? " [clicks switch to Formatted]" : ""}:
-          </span>
-          {activeFile.sinks.slice(0, 80).map((sink, idx) => (
-            <button
-              key={`${sink.line}-${sink.label}-${idx}`}
-              type="button"
-              onClick={() => jumpToLocation(activeFile.path, sink.line)}
-              title={sink.snippet}
-              className={
-                sink.category === "RHC/EVAL" || sink.severity === "CRITICAL"
-                  ? "shrink-0 rounded border border-red-800 bg-red-950/80 px-2 py-0.5 font-mono text-[10px] text-red-200 hover:bg-red-900"
-                  : "shrink-0 rounded border border-orange-800/80 bg-orange-950/80 px-2 py-0.5 font-mono text-[10px] text-orange-200 hover:bg-orange-900"
-              }
-            >
-              L{sink.line} {sink.label}
-            </button>
-          ))}
         </div>
       )}
 

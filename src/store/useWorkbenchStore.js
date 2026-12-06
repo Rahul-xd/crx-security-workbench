@@ -5,6 +5,7 @@ import {
   closePackage,
   normalizeFileInPackage,
   forceScanFileInPackage,
+  searchFilesInPackage,
 } from "../worker/workerClient.js";
 import {
   estimateSelectedTokens,
@@ -26,6 +27,17 @@ import {
 const IGNORE_GLOBS_STORAGE_KEY = "ignore_globs";
 const SELECTION_RULES_STORAGE_KEY = "selection_rules";
 const WORD_WRAP_STORAGE_KEY = "word_wrap";
+const LEFT_PANE_WIDTH_KEY = "left_pane_width";
+const RIGHT_PANE_WIDTH_KEY = "right_pane_width";
+
+export const PANE_WIDTH_LIMITS = {
+  LEFT_DEFAULT: 310,
+  LEFT_MIN: 220,
+  LEFT_MAX: 520,
+  RIGHT_DEFAULT: 380,
+  RIGHT_MIN: 280,
+  RIGHT_MAX: 620,
+};
 
 const JS_EXT_RE = /\.(js|mjs|cjs|ts|jsx|tsx)$/i;
 const HTML_EXT_RE = /\.html?$/i;
@@ -43,6 +55,13 @@ export const DEFAULT_SELECTION_RULES = {
   riskyOnly: false,
 };
 
+export const DEFAULT_GLOBAL_SEARCH_OPTIONS = {
+  isRegex: false,
+  caseSensitive: false,
+  wholeWord: false,
+  scope: "all", // "all" | "selected" | "core"
+};
+
 const EMPTY_TOKEN_STATS = {
   selectedCount: 0,
   totalChars: 0,
@@ -50,7 +69,14 @@ const EMPTY_TOKEN_STATS = {
 };
 
 let activeRunCounter = 0;
+let searchRunCounter = 0;
 let jumpNonceCounter = 0;
+
+function clampNumber(value, min, max, fallback) {
+  const num = Number(value);
+  if (!Number.isFinite(num)) return fallback;
+  return Math.min(max, Math.max(min, Math.round(num)));
+}
 
 function loadInitialIgnoreGlobs() {
   const saved = storageGet(IGNORE_GLOBS_STORAGE_KEY, null);
@@ -59,6 +85,24 @@ function loadInitialIgnoreGlobs() {
 
 function loadInitialWordWrap() {
   return storageGet(WORD_WRAP_STORAGE_KEY, "false") === "true";
+}
+
+function loadInitialLeftPaneWidth() {
+  return clampNumber(
+    storageGet(LEFT_PANE_WIDTH_KEY, null),
+    PANE_WIDTH_LIMITS.LEFT_MIN,
+    PANE_WIDTH_LIMITS.LEFT_MAX,
+    PANE_WIDTH_LIMITS.LEFT_DEFAULT
+  );
+}
+
+function loadInitialRightPaneWidth() {
+  return clampNumber(
+    storageGet(RIGHT_PANE_WIDTH_KEY, null),
+    PANE_WIDTH_LIMITS.RIGHT_MIN,
+    PANE_WIDTH_LIMITS.RIGHT_MAX,
+    PANE_WIDTH_LIMITS.RIGHT_DEFAULT
+  );
 }
 
 function loadInitialSelectionRules() {
@@ -167,10 +211,6 @@ function computeCoreCustomSelection(report, ignoreGlobsText) {
   return computeSelectionForRules(report, DEFAULT_SELECTION_RULES, ignoreGlobsText);
 }
 
-/**
- * Immutably merges a single-file FILE_UPDATED delta from the worker or fallback cache
- * into the active AnalysisReport.
- */
 function applyFileUpdatedDelta(report, delta) {
   const contextUpdates = new Map(delta.updatedContextsByPath ?? []);
   const nextFiles = report.files.map((file) => {
@@ -221,18 +261,27 @@ export const useWorkbenchStore = create((set, get) => ({
   fileActionNotice: null,
   wordWrap: loadInitialWordWrap(),
   jumpTarget: null,
-  rightTab: "flows",
+  rightTab: "flows", // "flows" | "findings" | "urls" | "search"
+  flowsThisFileOnly: false,
   fileFilter: "",
   contextFilter: "ALL",
   includedOnly: false,
   ignoreGlobs: loadInitialIgnoreGlobs(),
   selectionRules: loadInitialSelectionRules(),
+  leftPaneWidth: loadInitialLeftPaneWidth(),
+  rightPaneWidth: loadInitialRightPaneWidth(),
+  globalSearchQuery: "",
+  globalSearchOptions: { ...DEFAULT_GLOBAL_SEARCH_OPTIONS },
+  globalSearchResults: null,
+  isSearching: false,
+  globalSearchError: null,
 
   analyzeFile: async (file) => {
     if (!file) return;
     if (get().isAnalyzing) return;
 
     const runId = ++activeRunCounter;
+    searchRunCounter += 1;
     const ignoreGlobs = get().ignoreGlobs;
 
     set({
@@ -240,6 +289,10 @@ export const useWorkbenchStore = create((set, get) => ({
       busyFilePath: null,
       fileActionNotice: null,
       error: null,
+      isSearching: false,
+      globalSearchQuery: "",
+      globalSearchResults: null,
+      globalSearchError: null,
       progress: {
         stage: "read",
         percent: 4,
@@ -286,10 +339,15 @@ export const useWorkbenchStore = create((set, get) => ({
         fileActionNotice: null,
         jumpTarget: null,
         rightTab: defaultTab,
+        flowsThisFileOnly: false,
         fileFilter: "",
         contextFilter: "ALL",
         includedOnly: false,
         selectionRules: { ...DEFAULT_SELECTION_RULES },
+        globalSearchQuery: "",
+        globalSearchResults: null,
+        isSearching: false,
+        globalSearchError: null,
       });
     } catch (err) {
       if (runId !== activeRunCounter) return;
@@ -307,6 +365,7 @@ export const useWorkbenchStore = create((set, get) => ({
     if (get().isAnalyzing) return;
 
     const runId = ++activeRunCounter;
+    searchRunCounter += 1;
     const ignoreGlobs = get().ignoreGlobs;
 
     set({
@@ -314,6 +373,10 @@ export const useWorkbenchStore = create((set, get) => ({
       busyFilePath: null,
       fileActionNotice: null,
       error: null,
+      isSearching: false,
+      globalSearchQuery: "",
+      globalSearchResults: null,
+      globalSearchError: null,
       progress: {
         stage: "read",
         percent: 8,
@@ -357,10 +420,15 @@ export const useWorkbenchStore = create((set, get) => ({
         fileActionNotice: null,
         jumpTarget: null,
         rightTab: defaultTab,
+        flowsThisFileOnly: false,
         fileFilter: "",
         contextFilter: "ALL",
         includedOnly: false,
         selectionRules: { ...DEFAULT_SELECTION_RULES },
+        globalSearchQuery: "",
+        globalSearchResults: null,
+        isSearching: false,
+        globalSearchError: null,
       });
     } catch (err) {
       if (runId !== activeRunCounter) return;
@@ -375,6 +443,7 @@ export const useWorkbenchStore = create((set, get) => ({
 
   closeCurrentPackage: async () => {
     activeRunCounter += 1;
+    searchRunCounter += 1;
     set({
       report: null,
       runtime: null,
@@ -389,9 +458,14 @@ export const useWorkbenchStore = create((set, get) => ({
       fileActionNotice: null,
       jumpTarget: null,
       rightTab: "flows",
+      flowsThisFileOnly: false,
       fileFilter: "",
       contextFilter: "ALL",
       includedOnly: false,
+      globalSearchQuery: "",
+      globalSearchResults: null,
+      isSearching: false,
+      globalSearchError: null,
     });
     await closePackage();
   },
@@ -413,7 +487,6 @@ export const useWorkbenchStore = create((set, get) => ({
     if (!report) return;
     const exists = report.files.some((f) => f.path === path);
     if (!exists) return;
-    // Reset to canonical formatted view and clear stale jump target / file notice
     set({
       activePath: path,
       activeViewMode: "canonical",
@@ -455,6 +528,37 @@ export const useWorkbenchStore = create((set, get) => ({
     set({ wordWrap: next });
   },
 
+  setLeftPaneWidth: (px) => {
+    const clamped = clampNumber(
+      px,
+      PANE_WIDTH_LIMITS.LEFT_MIN,
+      PANE_WIDTH_LIMITS.LEFT_MAX,
+      PANE_WIDTH_LIMITS.LEFT_DEFAULT
+    );
+    storageSet(LEFT_PANE_WIDTH_KEY, String(clamped));
+    set({ leftPaneWidth: clamped });
+  },
+
+  setRightPaneWidth: (px) => {
+    const clamped = clampNumber(
+      px,
+      PANE_WIDTH_LIMITS.RIGHT_MIN,
+      PANE_WIDTH_LIMITS.RIGHT_MAX,
+      PANE_WIDTH_LIMITS.RIGHT_DEFAULT
+    );
+    storageSet(RIGHT_PANE_WIDTH_KEY, String(clamped));
+    set({ rightPaneWidth: clamped });
+  },
+
+  resetPaneWidths: () => {
+    storageSet(LEFT_PANE_WIDTH_KEY, String(PANE_WIDTH_LIMITS.LEFT_DEFAULT));
+    storageSet(RIGHT_PANE_WIDTH_KEY, String(PANE_WIDTH_LIMITS.RIGHT_DEFAULT));
+    set({
+      leftPaneWidth: PANE_WIDTH_LIMITS.LEFT_DEFAULT,
+      rightPaneWidth: PANE_WIDTH_LIMITS.RIGHT_DEFAULT,
+    });
+  },
+
   jumpToLocation: (path, line) => {
     const { report } = get();
     if (!report) return;
@@ -467,7 +571,6 @@ export const useWorkbenchStore = create((set, get) => ({
     );
     const nonce = ++jumpNonceCounter;
 
-    // Always snap to canonical view so AST line numbers align 1:1 with displayed lines
     set({
       activePath: path,
       activeViewMode: "canonical",
@@ -573,9 +676,104 @@ export const useWorkbenchStore = create((set, get) => ({
   },
 
   setRightTab: (tab) => {
-    if (tab === "flows" || tab === "findings" || tab === "urls") {
+    if (tab === "flows" || tab === "findings" || tab === "urls" || tab === "search") {
       set({ rightTab: tab });
     }
+  },
+
+  setFlowsThisFileOnly: (value) => set({ flowsThisFileOnly: Boolean(value) }),
+
+  toggleFlowsThisFileOnly: () =>
+    set((s) => ({ flowsThisFileOnly: !s.flowsThisFileOnly })),
+
+  setGlobalSearchQuery: (query) =>
+    set({
+      globalSearchQuery: String(query ?? ""),
+      globalSearchError: null,
+    }),
+
+  setGlobalSearchOptions: (patch) => {
+    const current = get().globalSearchOptions;
+    const next = { ...current, ...patch };
+    if (next.scope !== "all" && next.scope !== "selected" && next.scope !== "core") {
+      next.scope = "all";
+    }
+    set({
+      globalSearchOptions: {
+        isRegex: Boolean(next.isRegex),
+        caseSensitive: Boolean(next.caseSensitive),
+        wholeWord: Boolean(next.wholeWord),
+        scope: next.scope,
+      },
+      globalSearchError: null,
+    });
+  },
+
+  runGlobalSearch: async (overrideQuery) => {
+    const state = get();
+    if (!state.report) return;
+
+    const queryText =
+      overrideQuery !== undefined ? String(overrideQuery) : state.globalSearchQuery;
+
+    if (overrideQuery !== undefined) {
+      set({ globalSearchQuery: queryText });
+    }
+
+    if (queryText.length === 0) {
+      searchRunCounter += 1;
+      set({
+        globalSearchResults: null,
+        isSearching: false,
+        globalSearchError: null,
+      });
+      return;
+    }
+
+    const searchId = ++searchRunCounter;
+    const pkgRunId = activeRunCounter;
+    const opts = get().globalSearchOptions;
+
+    set({
+      isSearching: true,
+      globalSearchError: null,
+    });
+
+    try {
+      const { result } = await searchFilesInPackage({
+        query: queryText,
+        isRegex: opts.isRegex,
+        caseSensitive: opts.caseSensitive,
+        wholeWord: opts.wholeWord,
+        scope: opts.scope,
+        selectedPaths: opts.scope === "selected" ? get().selectedPaths : null,
+      });
+
+      if (searchId !== searchRunCounter || pkgRunId !== activeRunCounter) return;
+
+      set({
+        globalSearchResults: result,
+        isSearching: false,
+        globalSearchError: null,
+      });
+    } catch (err) {
+      if (searchId !== searchRunCounter || pkgRunId !== activeRunCounter) return;
+      set({
+        globalSearchResults: null,
+        isSearching: false,
+        globalSearchError: err instanceof Error ? err.message : String(err),
+      });
+    }
+  },
+
+  clearGlobalSearch: () => {
+    searchRunCounter += 1;
+    set({
+      globalSearchQuery: "",
+      globalSearchResults: null,
+      isSearching: false,
+      globalSearchError: null,
+    });
   },
 
   setFileFilter: (value) => set({ fileFilter: String(value ?? "") }),

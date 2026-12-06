@@ -23,6 +23,36 @@ const SENSITIVE_PERMISSIONS = new Set([
 
 const SCRIPT_SRC_RE = /<script\b[^>]*\bsrc\s*=\s*["']([^"']+)["']/gi;
 
+// MV3 declarativeNetRequest static ruleset audit lists
+const CRITICAL_SECURITY_HEADERS = new Set([
+  "content-security-policy",
+  "x-frame-options",
+  "strict-transport-security",
+]);
+
+const HIGH_SECURITY_HEADERS = new Set([
+  "content-security-policy-report-only",
+  "x-content-type-options",
+  "x-xss-protection",
+  "permissions-policy",
+  "cross-origin-opener-policy",
+  "cross-origin-embedder-policy",
+  "cross-origin-resource-policy",
+]);
+
+const AUTH_SENSITIVE_HEADERS = new Set([
+  "cookie",
+  "set-cookie",
+  "authorization",
+  "proxy-authorization",
+  "origin",
+  "referer",
+]);
+
+const MAX_DNR_FINDINGS_PER_RULE_CATEGORY = 15;
+const MAX_DNR_AUTO_FORMAT_BYTES = 512 * 1024;
+const MAX_DNR_AUTO_FORMAT_RULES = 2000;
+
 export function normalizePath(rawPath) {
   if (!rawPath || typeof rawPath !== "string") return "";
   return rawPath
@@ -56,7 +86,7 @@ export function resolveRelativePath(baseHtmlPath, refPath) {
 }
 
 /**
- * Strips JSONC comments (// and /* *\/) outside string literals and removes trailing commas.
+ * Strips JSONC comments (// and block comments) outside string literals and removes trailing commas.
  */
 function sanitizeRelaxedJson(rawText) {
   let out = "";
@@ -100,7 +130,6 @@ function sanitizeRelaxedJson(rawText) {
     if (ch === "/" && next === "*") {
       const end = rawText.indexOf("*/", i + 2);
       if (end === -1) break;
-      // Preserve line breaks inside block comments
       const commentBody = rawText.slice(i, end + 2);
       const newlineCount = (commentBody.match(/\n/g) || []).length;
       out += "\n".repeat(newlineCount);
@@ -112,7 +141,6 @@ function sanitizeRelaxedJson(rawText) {
     i += 1;
   }
 
-  // Remove trailing commas before closing ] or }
   return out.replace(/,\s*([}\]])/g, "$1");
 }
 
@@ -186,7 +214,6 @@ export function findManifestKeyLine(formattedManifestText, topLevelKey, valueHin
 
   const valueNeedle = `"${valueHint}"`;
   for (let i = keyLine - 1; i < lines.length; i++) {
-    // Stop searching once the next top-level key starts
     if (i > keyLine - 1 && /^  "[^"]+":/.test(lines[i])) break;
     if (lines[i].includes(valueNeedle)) {
       return i + 1;
@@ -194,6 +221,431 @@ export function findManifestKeyLine(formattedManifestText, topLevelKey, valueHin
   }
 
   return keyLine;
+}
+
+function parseAndFormatDnrJson(rawContent) {
+  const clean = stripBom(String(rawContent ?? ""));
+
+  try {
+    const parsed = JSON.parse(clean);
+    if (Array.isArray(parsed)) {
+      const shouldPretty =
+        clean.length <= MAX_DNR_AUTO_FORMAT_BYTES &&
+        parsed.length <= MAX_DNR_AUTO_FORMAT_RULES;
+      return {
+        rules: parsed,
+        formattedContent: shouldPretty ? JSON.stringify(parsed, null, 2) : null,
+        parseStatus: "strict",
+        parseError: null,
+      };
+    }
+    return {
+      rules: null,
+      formattedContent: clean,
+      parseStatus: "failed",
+      parseError: "DNR ruleset root value must be a JSON array of rule objects.",
+    };
+  } catch (strictErr) {
+    try {
+      const sanitized = sanitizeRelaxedJson(clean);
+      const parsed = JSON.parse(sanitized);
+      if (Array.isArray(parsed)) {
+        const shouldPretty =
+          clean.length <= MAX_DNR_AUTO_FORMAT_BYTES &&
+          parsed.length <= MAX_DNR_AUTO_FORMAT_RULES;
+        return {
+          rules: parsed,
+          formattedContent: shouldPretty ? JSON.stringify(parsed, null, 2) : null,
+          parseStatus: "relaxed",
+          parseError: strictErr instanceof Error ? strictErr.message : String(strictErr),
+        };
+      }
+    } catch {
+      // Fall through to graceful failure
+    }
+
+    return {
+      rules: null,
+      formattedContent: clean,
+      parseStatus: "failed",
+      parseError: strictErr instanceof Error ? strictErr.message : String(strictErr),
+    };
+  }
+}
+
+/**
+ * Maps each top-level rule element in a 2-space pretty-printed DNR JSON array
+ * to its exact 1-based [startLine, endLine] range.
+ */
+function indexPrettyDnrRuleRanges(lines) {
+  const ranges = [];
+  let currentStart = -1;
+
+  for (let i = 0; i < lines.length; i++) {
+    const line = lines[i];
+    if (line === "  {" || line === "  {}") {
+      currentStart = i + 1;
+      if (line === "  {}") {
+        ranges.push({ startLine: currentStart, endLine: currentStart });
+        currentStart = -1;
+      }
+    } else if (currentStart !== -1 && (line === "  }" || line === "  },")) {
+      ranges.push({ startLine: currentStart, endLine: i + 1 });
+      currentStart = -1;
+    }
+  }
+
+  return ranges;
+}
+
+function findLineInRuleRange(lines, range, needle) {
+  if (!range) return 1;
+  if (!needle) return range.startLine;
+
+  const lowerNeedle = String(needle).toLowerCase();
+  const startIdx = Math.max(0, range.startLine - 1);
+  const endIdx = Math.min(lines.length - 1, range.endLine - 1);
+
+  for (let i = startIdx; i <= endIdx; i++) {
+    if (lines[i].toLowerCase().includes(lowerNeedle)) {
+      return i + 1;
+    }
+  }
+  return range.startLine;
+}
+
+function isSecurityHeader(headerLower) {
+  return (
+    CRITICAL_SECURITY_HEADERS.has(headerLower) ||
+    HIGH_SECURITY_HEADERS.has(headerLower) ||
+    headerLower.startsWith("cross-origin-")
+  );
+}
+
+function isBroadDnrCondition(condition) {
+  if (!condition || typeof condition !== "object") return true;
+
+  const hasDomainScope =
+    (Array.isArray(condition.requestDomains) && condition.requestDomains.length > 0) ||
+    (Array.isArray(condition.initiatorDomains) && condition.initiatorDomains.length > 0) ||
+    (Array.isArray(condition.domains) && condition.domains.length > 0);
+
+  if (hasDomainScope) return false;
+
+  const urlFilter = typeof condition.urlFilter === "string" ? condition.urlFilter.trim() : "";
+  const regexFilter = typeof condition.regexFilter === "string" ? condition.regexFilter.trim() : "";
+
+  if (!urlFilter && !regexFilter) return true;
+
+  if (urlFilter) {
+    if (
+      urlFilter === "*" ||
+      urlFilter === "||" ||
+      urlFilter === "http" ||
+      urlFilter === "https" ||
+      urlFilter === "http://" ||
+      urlFilter === "https://" ||
+      urlFilter === "*://*/*" ||
+      /^[\*|/:]+$/.test(urlFilter)
+    ) {
+      return true;
+    }
+  }
+
+  if (regexFilter) {
+    if (
+      /^\^?(?:https?:\\?\/\\?\/)?\(\?:?https\?\\?\/\\?\/\)\??\.\*\$?$/i.test(regexFilter) ||
+      /^\^?\.\*\$?$/.test(regexFilter) ||
+      /^\^?\.\+\$?$/.test(regexFilter) ||
+      /^\^?https\?:\/\/\.\*/i.test(regexFilter)
+    ) {
+      return true;
+    }
+  }
+
+  return false;
+}
+
+function getExternalRedirectTarget(redirectObj) {
+  if (!redirectObj || typeof redirectObj !== "object") return null;
+
+  if (typeof redirectObj.url === "string" && /^https?:\/\//i.test(redirectObj.url.trim())) {
+    return redirectObj.url.trim();
+  }
+  if (
+    typeof redirectObj.regexSubstitution === "string" &&
+    /^https?:\/\//i.test(redirectObj.regexSubstitution.trim())
+  ) {
+    return redirectObj.regexSubstitution.trim();
+  }
+  if (redirectObj.transform && typeof redirectObj.transform.host === "string" && redirectObj.transform.host.trim()) {
+    return `host=${redirectObj.transform.host.trim()}`;
+  }
+  return null;
+}
+
+/**
+ * Audits MV3 declarativeNetRequest static JSON rulesets declared in manifest.json.
+ * Pre-formats each valid ruleset JSON in place (preserving rawContent) so findings jump
+ * to exact lines inside CodeViewer.jsx.
+ */
+export function auditDnrRulesets(dnrRulePaths, entriesOrMap) {
+  const entriesByPath =
+    entriesOrMap instanceof Map
+      ? entriesOrMap
+      : new Map((entriesOrMap ?? []).map((e) => [e.path, e]));
+
+  const findings = [];
+  const formattedPaths = new Set();
+  const rulesetSummaries = [];
+
+  let totalRules = 0;
+  let securityHeaderStrips = 0;
+  let authHeaderTampers = 0;
+  let redirects = 0;
+  let broadRules = 0;
+  let regexRules = 0;
+
+  const uniquePaths = [...new Set((dnrRulePaths ?? []).map(normalizePath).filter(Boolean))];
+
+  for (const rulePath of uniquePaths) {
+    const entry = entriesByPath.get(rulePath);
+
+    if (!entry) {
+      rulesetSummaries.push({
+        path: rulePath,
+        status: "missing",
+        ruleCount: 0,
+        actionCounts: {},
+        flaggedCount: 0,
+      });
+      continue;
+    }
+
+    if (entry.isBinary || entry.content === null) {
+      findings.push({
+        severity: "MEDIUM",
+        ruleId: "DNR_BINARY_RULESET",
+        file: rulePath,
+        line: 1,
+        context: "SW",
+        message: "Declared declarativeNetRequest ruleset is binary or uninflated and could not be audited.",
+      });
+      rulesetSummaries.push({
+        path: rulePath,
+        status: "binary",
+        ruleCount: 0,
+        actionCounts: {},
+        flaggedCount: 1,
+      });
+      continue;
+    }
+
+    const parsed = parseAndFormatDnrJson(entry.content);
+    if (!parsed.rules) {
+      findings.push({
+        severity: "MEDIUM",
+        ruleId: "DNR_PARSE_ERROR",
+        file: rulePath,
+        line: 1,
+        context: "SW",
+        message: `Could not parse declarativeNetRequest ruleset JSON (${parsed.parseError}).`,
+      });
+      rulesetSummaries.push({
+        path: rulePath,
+        status: "parse-error",
+        ruleCount: 0,
+        actionCounts: {},
+        flaggedCount: 1,
+      });
+      continue;
+    }
+
+    let lines = [];
+    let ruleRanges = [];
+    if (parsed.formattedContent !== null) {
+      entry.rawContent = entry.content;
+      entry.content = parsed.formattedContent;
+      formattedPaths.add(rulePath);
+      lines = parsed.formattedContent.split("\n");
+      ruleRanges = indexPrettyDnrRuleRanges(lines);
+    }
+    const actionCounts = {};
+
+    let rulesetFlagged = 0;
+    let secHeaderFindingsInFile = 0;
+    let authHeaderFindingsInFile = 0;
+    let redirectFindingsInFile = 0;
+    let broadRuleFindingsInFile = 0;
+    let regexCountInFile = 0;
+
+    for (let idx = 0; idx < parsed.rules.length; idx++) {
+      const rule = parsed.rules[idx];
+      if (!rule || typeof rule !== "object") continue;
+
+      totalRules += 1;
+      const ruleIdLabel = rule.id !== undefined ? `#${rule.id}` : `[index ${idx}]`;
+      const range = ruleRanges[idx] || { startLine: 1, endLine: 1 };
+      const action = rule.action && typeof rule.action === "object" ? rule.action : {};
+      const actionType = typeof action.type === "string" ? action.type : "unknown";
+      const condition = rule.condition && typeof rule.condition === "object" ? rule.condition : {};
+
+      actionCounts[actionType] = (actionCounts[actionType] || 0) + 1;
+
+      const isBroad = isBroadDnrCondition(condition);
+      const hasRegexFilter =
+        typeof condition.regexFilter === "string" && condition.regexFilter.trim().length > 0;
+      if (hasRegexFilter) {
+        regexRules += 1;
+        regexCountInFile += 1;
+      }
+
+      // 1. modifyHeaders: Security-header stripping & Auth/Cookie/Origin header tampering
+      if (actionType === "modifyHeaders") {
+        const headerOps = [
+          ...(Array.isArray(action.responseHeaders)
+            ? action.responseHeaders.map((h) => ({ ...h, direction: "response" }))
+            : []),
+          ...(Array.isArray(action.requestHeaders)
+            ? action.requestHeaders.map((h) => ({ ...h, direction: "request" }))
+            : []),
+        ];
+
+        for (const h of headerOps) {
+          if (!h || typeof h.header !== "string") continue;
+          const headerName = h.header.trim();
+          const headerLower = headerName.toLowerCase();
+          const op = typeof h.operation === "string" ? h.operation.toLowerCase() : "";
+
+          if (isSecurityHeader(headerLower) && (op === "remove" || op === "set")) {
+            securityHeaderStrips += 1;
+            rulesetFlagged += 1;
+            if (secHeaderFindingsInFile < MAX_DNR_FINDINGS_PER_RULE_CATEGORY) {
+              secHeaderFindingsInFile += 1;
+              const sev =
+                CRITICAL_SECURITY_HEADERS.has(headerLower) && op === "remove"
+                  ? "CRITICAL"
+                  : "HIGH";
+              findings.push({
+                severity: sev,
+                ruleId: "DNR_SECURITY_HEADER_STRIP",
+                file: rulePath,
+                line: findLineInRuleRange(lines, range, headerName),
+                context: "SW",
+                message: `DNR rule ${ruleIdLabel} ${op}s security ${h.direction} header "${headerName}"${isBroad ? " on broad URL scope" : ""}.`,
+              });
+            }
+          } else if (
+            AUTH_SENSITIVE_HEADERS.has(headerLower) &&
+            (op === "set" || op === "append" || op === "remove")
+          ) {
+            authHeaderTampers += 1;
+            rulesetFlagged += 1;
+            if (authHeaderFindingsInFile < MAX_DNR_FINDINGS_PER_RULE_CATEGORY) {
+              authHeaderFindingsInFile += 1;
+              findings.push({
+                severity: "HIGH",
+                ruleId: "DNR_AUTH_HEADER_TAMPER",
+                file: rulePath,
+                line: findLineInRuleRange(lines, range, headerName),
+                context: "SW",
+                message: `DNR rule ${ruleIdLabel} ${op}s sensitive ${h.direction} header "${headerName}"${isBroad ? " on broad URL scope" : ""}.`,
+              });
+            }
+          }
+        }
+      }
+
+      // 2. redirect: Broad traffic hijacking / external redirection
+      if (actionType === "redirect") {
+        redirects += 1;
+        const externalTarget = getExternalRedirectTarget(action.redirect);
+        if (externalTarget && (isBroad || hasRegexFilter)) {
+          rulesetFlagged += 1;
+          broadRules += 1;
+          if (redirectFindingsInFile < MAX_DNR_FINDINGS_PER_RULE_CATEGORY) {
+            redirectFindingsInFile += 1;
+            findings.push({
+              severity: "HIGH",
+              ruleId: "DNR_BROAD_REDIRECT",
+              file: rulePath,
+              line: findLineInRuleRange(lines, range, '"redirect"'),
+              context: "SW",
+              message: `DNR rule ${ruleIdLabel} redirects ${isBroad ? "broad traffic" : "regex-matched traffic"} externally (${externalTarget.slice(0, 90)}).`,
+            });
+          }
+        } else if (isBroad) {
+          broadRules += 1;
+          rulesetFlagged += 1;
+          if (redirectFindingsInFile < MAX_DNR_FINDINGS_PER_RULE_CATEGORY) {
+            redirectFindingsInFile += 1;
+            findings.push({
+              severity: "MEDIUM",
+              ruleId: "DNR_BROAD_REDIRECT",
+              file: rulePath,
+              line: findLineInRuleRange(lines, range, '"redirect"'),
+              context: "SW",
+              message: `DNR rule ${ruleIdLabel} applies a redirect action across a broad URL condition.`,
+            });
+          }
+        }
+      }
+
+      // 3. Broad block / upgradeScheme or broad regexFilter rules
+      if (
+        (actionType === "block" || actionType === "upgradeScheme" || actionType === "allowAllRequests") &&
+        isBroad
+      ) {
+        broadRules += 1;
+        rulesetFlagged += 1;
+        if (broadRuleFindingsInFile < 6) {
+          broadRuleFindingsInFile += 1;
+          findings.push({
+            severity: "MEDIUM",
+            ruleId: "DNR_BROAD_RULE",
+            file: rulePath,
+            line: findLineInRuleRange(lines, range, `"${actionType}"`),
+            context: "SW",
+            message: `DNR rule ${ruleIdLabel} applies "${actionType}" with an unscoped/broad match condition.`,
+          });
+        }
+      }
+    }
+
+    if (regexCountInFile > 0 && broadRuleFindingsInFile === 0 && redirectFindingsInFile === 0) {
+      findings.push({
+        severity: "LOW",
+        ruleId: "DNR_BROAD_RULE",
+        file: rulePath,
+        line: 1,
+        context: "SW",
+        message: `DNR ruleset defines ${regexCountInFile} regexFilter rule(s) out of ${parsed.rules.length} total rules.`,
+      });
+    }
+
+    rulesetSummaries.push({
+      path: rulePath,
+      status: "parsed",
+      ruleCount: parsed.rules.length,
+      actionCounts,
+      flaggedCount: rulesetFlagged,
+    });
+  }
+
+  return {
+    findings,
+    formattedPaths,
+    dnrSummary: {
+      totalRulesets: uniquePaths.length,
+      totalRules,
+      securityHeaderStrips,
+      authHeaderTampers,
+      redirects,
+      broadRules,
+      regexRules,
+      rulesets: rulesetSummaries,
+    },
+  };
 }
 
 function addContext(contextMap, rawPath, ctx) {
@@ -595,7 +1047,6 @@ export function auditManifest(manifest, rawEntries, formattedManifestText = "") 
     );
   }
 
-  // Flag declared manifest entrypoints that do not exist in the package
   for (const ep of declaredEntrypoints) {
     if (!ep.exists) {
       findings.push({

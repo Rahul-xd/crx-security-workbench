@@ -2,6 +2,7 @@ import { unpackCrx, prepareFolderEntries } from "./crxUnpacker.js";
 import {
   parseAndFormatManifest,
   auditManifest,
+  auditDnrRulesets,
   propagateHtmlScriptContexts,
 } from "./manifestAuditor.js";
 import {
@@ -21,10 +22,10 @@ import { analyzeJavaScriptFile, extractUrlsFromCss } from "./astAnalyzer.js";
 import { linkCrossContextFlows } from "./flowLinker.js";
 
 export const FORMAT_TIER_LIMITS = {
-  TIER_1A_MAX_BYTES: 350 * 1024,          // <= 350 KB: full AST deobfuscate + astring
+  TIER_1A_MAX_BYTES: 350 * 1024,             // <= 350 KB: full AST deobfuscate + astring
   TIER_1A_CUMULATIVE_CAP: 1.5 * 1024 * 1024, // 1.5 MB total Tier-1A budget per package
-  TIER_1B_MAX_BYTES: 1.2 * 1024 * 1024,   // 350 KB - 1.2 MB: fast lightFormatJs + single Acorn parse
-  TIER_2_MAX_BYTES: 2.5 * 1024 * 1024,    // 1.2 MB - 2.5 MB: single-pass raw Acorn + on-demand format
+  TIER_1B_MAX_BYTES: 1.2 * 1024 * 1024,      // 350 KB - 1.2 MB: fast lightFormatJs + single Acorn parse
+  TIER_2_MAX_BYTES: 2.5 * 1024 * 1024,       // 1.2 MB - 2.5 MB: single-pass raw Acorn + on-demand format
 };
 
 const JS_EXT_RE = /\.(js|mjs|cjs)$/i;
@@ -48,6 +49,12 @@ const BASE_FINDING_RULES = new Set([
   "MANIFEST_BROAD_WAR",
   "MANIFEST_MV2_LEGACY",
   "MANIFEST_MISSING_ENTRYPOINT",
+  "DNR_PARSE_ERROR",
+  "DNR_BINARY_RULESET",
+  "DNR_SECURITY_HEADER_STRIP",
+  "DNR_AUTH_HEADER_TAMPER",
+  "DNR_BROAD_REDIRECT",
+  "DNR_BROAD_RULE",
   "BINARY_WASM_PRESENT",
   "TROJAN_VENDOR_API",
   "OBFUSCATED_OR_HIGH_ENTROPY",
@@ -63,7 +70,18 @@ function reportProgress(onProgress, stage, percent, detail) {
   }
 }
 
-function computeStatsFromFiles(files, cssUrls, durationMs) {
+function countDeobfTransforms(stats) {
+  if (!stats || typeof stats !== "object") return 0;
+  return (
+    (stats.foldedConcats ?? 0) +
+    (stats.decodedEscapes ?? 0) +
+    (stats.decodedAtob ?? 0) +
+    (stats.decodedCharCode ?? 0) +
+    (stats.unwrappedProps ?? 0)
+  );
+}
+
+function computeStatsFromFiles(files, cssUrls, dnrSummary, durationMs) {
   let textFiles = 0;
   let binaryFiles = 0;
   let wasmFiles = 0;
@@ -93,7 +111,13 @@ function computeStatsFromFiles(files, cssUrls, durationMs) {
     if (file.isVendor) vendorFiles += 1;
     if (file.isLocale) localeFiles += 1;
     if (file.hasTrojanApi) trojanVendorFiles += 1;
-    if (!file.isVendor && !file.isLocale && !file.isMeta && JS_EXT_RE.test(file.path) && (file.isObfuscated || file.highEntropy)) {
+    if (
+      !file.isVendor &&
+      !file.isLocale &&
+      !file.isMeta &&
+      JS_EXT_RE.test(file.path) &&
+      (file.isObfuscated || file.highEntropy)
+    ) {
       obfuscatedFiles += 1;
     }
 
@@ -145,6 +169,8 @@ function computeStatsFromFiles(files, cssUrls, durationMs) {
     normalizedFiles,
     forceScannedFiles,
     cssUrlCount: cssUrls.length,
+    dnrRulesets: dnrSummary?.totalRulesets ?? 0,
+    dnrTotalRules: dnrSummary?.totalRules ?? 0,
     durationMs,
   };
 }
@@ -226,7 +252,7 @@ function sortAndIdFindings(findings) {
 }
 
 /**
- * Pure, UI-free v0.2 analysis pipeline with 4-tier JS formatting/normalization budgets.
+ * Pure, UI-free v0.2 analysis pipeline with MV3 DNR auditing and 4-tier JS formatting budgets.
  * Accepts either an archive ArrayBuffer (.crx/.zip) or `{ kind: "folder", folderName, entries }`.
  */
 export async function runPipeline(input, options = {}) {
@@ -256,8 +282,9 @@ export async function runPipeline(input, options = {}) {
     ? await prepareFolderEntries(input.entries)
     : await unpackCrx(input);
 
-  reportProgress(onProgress, "manifest", 20, "Auditing manifest.json and mapping execution contexts...");
+  reportProgress(onProgress, "manifest", 20, "Auditing manifest.json, DNR rulesets, and execution contexts...");
 
+  const unpackedByPath = new Map(unpacked.entries.map((e) => [e.path, e]));
   const manifestEntry = unpacked.entries.find(
     (e) => !e.isBinary && e.path === "manifest.json"
   );
@@ -316,6 +343,13 @@ export async function runPipeline(input, options = {}) {
     manifestFormattedText
   );
 
+  // Pre-format & audit MV3 declarativeNetRequest static JSON rulesets before files[] creation
+  const {
+    findings: dnrFindings,
+    formattedPaths: dnrFormattedPaths,
+    dnrSummary,
+  } = auditDnrRulesets(manifestSummary.dnrRulePaths, unpackedByPath);
+
   reportProgress(onProgress, "classify", 28, "Fingerprinting vendor bundles, locales, entropy, and Trojan APIs...");
 
   const allPaths = unpacked.entries.map((e) => e.path);
@@ -332,7 +366,9 @@ export async function runPipeline(input, options = {}) {
     });
 
     const isJs = !entry.isBinary && JS_EXT_RE.test(entry.path);
-    const isManifestPretty = entry.path === "manifest.json" && manifestWasFormatted;
+    const isPreFormattedJson =
+      (entry.path === "manifest.json" && manifestWasFormatted) ||
+      dnrFormattedPaths.has(entry.path);
 
     const fileObj = {
       path: entry.path,
@@ -347,7 +383,7 @@ export async function runPipeline(input, options = {}) {
       contexts,
       parseMode: entry.isBinary ? "binary" : "non-js",
       formatTier: entry.isBinary ? "binary" : isJs ? "3" : "non-js",
-      normalizationMode: isManifestPretty ? "json-pretty" : "none",
+      normalizationMode: isPreFormattedJson ? "json-pretty" : "none",
       deobfuscationStats: null,
       isMinified: isJs ? isMinifiedJs(entry.content ?? "") : false,
       forceScanned: false,
@@ -361,7 +397,7 @@ export async function runPipeline(input, options = {}) {
   });
 
   const fileByPath = new Map(files.map((f) => [f.path, f]));
-  const findings = [...preManifestFindings, ...manifestFindings];
+  const findings = [...preManifestFindings, ...manifestFindings, ...dnrFindings];
   const endpoints = [];
   const urls = [];
   const cssUrls = [];
@@ -468,12 +504,7 @@ export async function runPipeline(input, options = {}) {
       tier1ACumulativeBytes += file.bytes;
 
       const norm = normalizeJavaScriptTier1A(rawSource);
-      const transformCount =
-        norm.stats.foldedConcats +
-        norm.stats.decodedEscapes +
-        norm.stats.decodedAtob +
-        norm.stats.decodedCharCode +
-        norm.stats.unwrappedProps;
+      const transformCount = countDeobfTransforms(norm.stats);
 
       if (norm.ok && norm.content !== null && (file.isMinified || transformCount > 0)) {
         file.rawContent = rawSource;
@@ -486,7 +517,9 @@ export async function runPipeline(input, options = {}) {
         file.normalizationMode = "light-format";
         file.deobfuscationStats = null;
       } else {
+        // Keep clean, already-formatted non-obfuscated source intact with original comments
         file.normalizationMode = "none";
+        file.deobfuscationStats = null;
       }
     }
     // Tier 1B: 350 KB - 1.2 MB (or Tier 1A cumulative overflow) -> fast O(N) lightFormatJs if minified
@@ -531,7 +564,7 @@ export async function runPipeline(input, options = {}) {
     ep.context = primaryContextByPath.get(ep.file) ?? ep.context;
   }
   for (const item of findings) {
-    if (item.file !== "manifest.json") {
+    if (item.file !== "manifest.json" && !dnrRuleSet.has(item.file)) {
       item.context = primaryContextByPath.get(item.file) ?? item.context;
     }
   }
@@ -551,7 +584,7 @@ export async function runPipeline(input, options = {}) {
   const flows = linkCrossContextFlows(endpoints);
   const normalizedFindings = sortAndIdFindings(findings);
   const durationMs = Math.round(performance.now() - start);
-  const stats = computeStatsFromFiles(files, cssUrls, durationMs);
+  const stats = computeStatsFromFiles(files, cssUrls, dnrSummary, durationMs);
 
   reportProgress(onProgress, "done", 100, "Analysis complete.");
 
@@ -567,6 +600,7 @@ export async function runPipeline(input, options = {}) {
       manifestParseStatus,
       ...manifestSummary,
       manifestEntrypoints,
+      dnrSummary,
     },
     manifest,
     files,
@@ -581,7 +615,7 @@ export async function runPipeline(input, options = {}) {
 
 /**
  * Builds the stateful worker / fallback cache from an AnalysisReport so single-file
- * on-demand mutations (NORMALIZE_FILE, FORCE_SCAN_FILE) never re-unpack the package.
+ * mutations (NORMALIZE_FILE, FORCE_SCAN_FILE) and global search never re-unpack the package.
  */
 export function createPackageCacheFromReport(report) {
   const filesByPath = new Map();
@@ -653,9 +687,10 @@ export function normalizeAndRescanFile(fileObj, mode = "auto") {
     throw new Error("File exceeded the 5 MB unpack cap and was not inflated.");
   }
 
-  const source = fileObj.rawContent !== null && fileObj.rawContent !== undefined
-    ? fileObj.rawContent
-    : fileObj.content ?? "";
+  const source =
+    fileObj.rawContent !== null && fileObj.rawContent !== undefined
+      ? fileObj.rawContent
+      : fileObj.content ?? "";
 
   let warning = null;
 
@@ -770,9 +805,10 @@ export function forceScanFile(fileObj, options = {}) {
     throw new Error("File exceeded the 5 MB unpack cap and was not inflated.");
   }
 
-  const source = fileObj.rawContent !== null && fileObj.rawContent !== undefined
-    ? fileObj.rawContent
-    : fileObj.content ?? "";
+  const source =
+    fileObj.rawContent !== null && fileObj.rawContent !== undefined
+      ? fileObj.rawContent
+      : fileObj.content ?? "";
 
   if (formatFirst && fileObj.normalizationMode === "none" && isMinifiedJs(source)) {
     fileObj.rawContent = source;
@@ -805,6 +841,8 @@ export function rebuildDerivedPackageData(cache) {
   const files = cache.fileOrder
     .map((p) => cache.filesByPath.get(p))
     .filter(Boolean);
+
+  const dnrRuleSet = new Set(cache.metadata?.dnrRulePaths ?? []);
 
   const updatedContextsByPath =
     cache.pendingDynamicContexts.length > 0
@@ -843,7 +881,7 @@ export function rebuildDerivedPackageData(cache) {
   const combinedFindings = [...cache.baseFindings];
   for (const list of cache.astFindingsByFile.values()) {
     for (const item of list) {
-      if (item.file !== "manifest.json") {
+      if (item.file !== "manifest.json" && !dnrRuleSet.has(item.file)) {
         item.context = primaryContextByPath.get(item.file) ?? item.context;
       }
       combinedFindings.push(item);
@@ -863,7 +901,12 @@ export function rebuildDerivedPackageData(cache) {
     };
   }
 
-  const stats = computeStatsFromFiles(files, cssUrls, cache.durationMs);
+  const stats = computeStatsFromFiles(
+    files,
+    cssUrls,
+    cache.metadata?.dnrSummary ?? null,
+    cache.durationMs
+  );
 
   return {
     updatedContextsByPath,

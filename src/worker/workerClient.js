@@ -6,6 +6,7 @@ import {
   forceScanFile,
   rebuildDerivedPackageData,
 } from "../engine/runPipeline.js";
+import { searchCachedFiles } from "../engine/globalSearch.js";
 
 const HANDSHAKE_TIMEOUT_MS = 1500;
 
@@ -78,6 +79,8 @@ function attachWorkerListeners(worker) {
       pending.resolve(true);
     } else if (msg.type === "RESULT") {
       pending.resolve(msg.report);
+    } else if (msg.type === "SEARCH_RESULT") {
+      pending.resolve(msg.result);
     } else if (msg.type === "FILE_UPDATED") {
       pending.resolve({
         path: msg.path,
@@ -367,6 +370,80 @@ export async function forceScanFileInPackage(path, options = {}) {
     updatedFile: { ...mutationResult.file },
     warning: mutationResult.warning,
     ...derived,
+    runtime: "main-thread-fallback",
+  };
+}
+
+/**
+ * Runs literal or regex cross-file search inside the Web Worker's cached filesByPath
+ * (zero re-transfer of file contents), mirrored cleanly in file:// fallback mode.
+ */
+export async function searchFilesInPackage(options = {}) {
+  const {
+    query = "",
+    isRegex = false,
+    caseSensitive = false,
+    wholeWord = false,
+    scope = "all",
+    selectedPaths = null,
+  } = options;
+
+  const selectedPathArray =
+    scope === "selected"
+      ? selectedPaths instanceof Set
+        ? [...selectedPaths]
+        : Array.isArray(selectedPaths)
+          ? selectedPaths
+          : []
+      : null;
+
+  if (workerStatus === "ready" && workerInstance) {
+    const requestId = nextRequestId("search");
+    const result = await new Promise((resolve, reject) => {
+      pendingRequests.set(requestId, {
+        resolve,
+        reject,
+        timeoutId: null,
+        onProgress: null,
+      });
+
+      workerInstance.postMessage({
+        type: "SEARCH_FILES",
+        requestId,
+        query,
+        isRegex,
+        caseSensitive,
+        wholeWord,
+        scope,
+        selectedPaths: selectedPathArray,
+      });
+    });
+
+    return {
+      result,
+      runtime: "worker",
+    };
+  }
+
+  if (!fallbackPackageCache) {
+    throw new Error("No active package is cached. Please re-open the extension.");
+  }
+
+  const files = fallbackPackageCache.fileOrder
+    .map((p) => fallbackPackageCache.filesByPath.get(p))
+    .filter(Boolean);
+
+  const result = searchCachedFiles(files, {
+    query,
+    isRegex,
+    caseSensitive,
+    wholeWord,
+    scope,
+    selectedPaths: selectedPathArray,
+  });
+
+  return {
+    result,
     runtime: "main-thread-fallback",
   };
 }

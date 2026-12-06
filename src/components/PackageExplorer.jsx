@@ -148,6 +148,7 @@ function FileRow({
 
   return (
     <div
+      data-file-path={file.path}
       onClick={() => onSelectFile(file.path)}
       className={`group flex cursor-pointer items-center gap-1.5 rounded px-1.5 py-1 text-xs ${indentClass} ${
         isSelected
@@ -422,6 +423,12 @@ export default function PackageExplorer() {
   };
   const [globDraft, setGlobDraft] = useState(ignoreGlobs);
   const masterCheckboxRef = useRef(null);
+
+  useEffect(() => {
+    const onCloseOverlays = () => setRulesOpen(false);
+    window.addEventListener("crx-wb:close-overlays", onCloseOverlays);
+    return () => window.removeEventListener("crx-wb:close-overlays", onCloseOverlays);
+  }, []);
 
   useEffect(() => {
     setGlobDraft(ignoreGlobs);
@@ -777,6 +784,7 @@ export default function PackageExplorer() {
         <div className="relative">
           <Search className="pointer-events-none absolute top-1/2 left-2.5 h-3.5 w-3.5 -translate-y-1/2 text-slate-500" />
           <input
+            data-explorer-search="true"
             type="text"
             value={fileFilter}
             onChange={(e) => setFileFilter(e.target.value)}

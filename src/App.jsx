@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 import { Upload, FolderOpen, Shield, X, RefreshCw } from "lucide-react";
-import { useWorkbenchStore } from "./store/useWorkbenchStore.js";
+import { useWorkbenchStore, PANE_WIDTH_LIMITS } from "./store/useWorkbenchStore.js";
 import { terminateAnalysisWorker } from "./worker/workerClient.js";
 import { UNPACK_LIMITS, isTextExtension } from "./engine/crxUnpacker.js";
 import TopBar from "./components/TopBar.jsx";
@@ -12,6 +12,7 @@ const SKIP_TRAVERSAL_DIR_NAMES = new Set([".git", "node_modules"]);
 const SKIP_TRAVERSAL_PATH_RE = /(?:^|\/)(?:\.git|node_modules)\//i;
 const ARCHIVE_EXT_RE = /\.(crx|zip)$/i;
 const WASM_EXT_RE = /\.wasm$/i;
+const MIN_CENTER_PANE_WIDTH = 320;
 
 function bytesToMagicHex(arrayBuffer) {
   const bytes = new Uint8Array(arrayBuffer);
@@ -38,7 +39,6 @@ function readAllDirectoryEntries(dirEntry) {
           for (let i = 0; i < batch.length; i++) {
             collected.push(batch[i]);
           }
-          // Loop until Chromium returns an empty batch (bypasses the 100-entry readEntries cap)
           readNextBatch();
         },
         (err) => reject(err)
@@ -71,7 +71,6 @@ async function buildFolderDescriptor(relPath, file, counters) {
   const isText = isTextExtension(relPath);
 
   if (!isText || isWasm) {
-    // Only read the first 16 bytes for binary/WASM assets so large media never floods RAM
     let magicHex = "";
     if (size > 0) {
       const sliceBuf = await file.slice(0, 16).arrayBuffer();
@@ -165,20 +164,52 @@ async function collectFromFileList(fileList) {
   return { descriptors, folderName };
 }
 
+function isFormInputElement(target) {
+  if (!target || !(target instanceof Element)) return false;
+  const tag = target.tagName;
+  if (tag === "INPUT" || tag === "TEXTAREA" || tag === "SELECT") return true;
+  if (target.closest(".cm-panels")) return true;
+  return false;
+}
+
+function isInsideCodeMirror(target) {
+  if (!target || !(target instanceof Element)) return false;
+  return Boolean(target.closest(".cm-editor"));
+}
+
+function isInteractiveControlElement(target) {
+  if (!target || !(target instanceof Element)) return false;
+  const tag = target.tagName;
+  if (tag === "BUTTON" || tag === "A" || tag === "SUMMARY") return true;
+  if (target.closest("button, a, summary, [role='button']")) return true;
+  return false;
+}
+
 export default function App() {
   const report = useWorkbenchStore((s) => s.report);
   const isAnalyzing = useWorkbenchStore((s) => s.isAnalyzing);
   const progress = useWorkbenchStore((s) => s.progress);
   const error = useWorkbenchStore((s) => s.error);
+  const leftPaneWidth = useWorkbenchStore((s) => s.leftPaneWidth);
+  const rightPaneWidth = useWorkbenchStore((s) => s.rightPaneWidth);
+
   const analyzeFile = useWorkbenchStore((s) => s.analyzeFile);
   const analyzeFolderFiles = useWorkbenchStore((s) => s.analyzeFolderFiles);
   const setError = useWorkbenchStore((s) => s.setError);
   const clearError = useWorkbenchStore((s) => s.clearError);
+  const setLeftPaneWidth = useWorkbenchStore((s) => s.setLeftPaneWidth);
+  const setRightPaneWidth = useWorkbenchStore((s) => s.setRightPaneWidth);
+  const resetPaneWidths = useWorkbenchStore((s) => s.resetPaneWidths);
 
   const archiveInputRef = useRef(null);
   const folderInputRef = useRef(null);
   const dragDepthRef = useRef(0);
-  const [isDragging, setIsDragging] = useState(false);
+  const resizeSessionRef = useRef(null);
+
+  const [isDraggingFile, setIsDraggingFile] = useState(false);
+  const [liveLeftWidth, setLiveLeftWidth] = useState(null);
+  const [liveRightWidth, setLiveRightWidth] = useState(null);
+  const [activeResizeSide, setActiveResizeSide] = useState(null);
 
   // Attach non-standard directory attributes imperatively for React 19 cleanliness
   useEffect(() => {
@@ -244,7 +275,7 @@ export default function App() {
     const onDragEnter = (e) => {
       e.preventDefault();
       dragDepthRef.current += 1;
-      setIsDragging(true);
+      setIsDraggingFile(true);
     };
 
     const onDragOver = (e) => {
@@ -255,14 +286,14 @@ export default function App() {
       e.preventDefault();
       dragDepthRef.current = Math.max(0, dragDepthRef.current - 1);
       if (dragDepthRef.current === 0) {
-        setIsDragging(false);
+        setIsDraggingFile(false);
       }
     };
 
     const onDrop = async (e) => {
       e.preventDefault();
       dragDepthRef.current = 0;
-      setIsDragging(false);
+      setIsDraggingFile(false);
 
       const items = Array.from(e.dataTransfer?.items ?? []);
       const fsEntries = items
@@ -300,7 +331,6 @@ export default function App() {
         return;
       }
 
-      // Single non-archive file dropped: try archive unpack if user renamed it, else report clearly
       analyzeFile(file);
     };
 
@@ -317,7 +347,191 @@ export default function App() {
     };
   }, [analyzeFile, analyzeFolderFiles, setError]);
 
+  // Global analyst keyboard shortcuts
+  useEffect(() => {
+    const onKeyDown = (e) => {
+      const store = useWorkbenchStore.getState();
+      if (!store.report) return;
+
+      // Ctrl+Shift+F / Cmd+Shift+F -> open Global Search tab & focus input
+      if ((e.ctrlKey || e.metaKey) && e.shiftKey && e.key.toLowerCase() === "f") {
+        e.preventDefault();
+        store.setRightTab("search");
+        window.dispatchEvent(new CustomEvent("crx-wb:focus-global-search"));
+        return;
+      }
+
+      // Escape closes workbench overlays/drawers when focus is not inside CodeMirror search
+      if (e.key === "Escape") {
+        const activeEl = document.activeElement;
+        if (!(activeEl instanceof Element && activeEl.closest(".cm-panels"))) {
+          window.dispatchEvent(new CustomEvent("crx-wb:close-overlays"));
+        }
+        return;
+      }
+
+      // Skip single-key shortcuts with modifiers or while editing form inputs
+      if (e.ctrlKey || e.metaKey || e.altKey) return;
+      if (isFormInputElement(e.target)) return;
+
+      // Allow /, [, and ] even when focus is inside the read-only CodeMirror viewer
+      const inCodeMirror = isInsideCodeMirror(e.target);
+
+      if (e.key === "/") {
+        e.preventDefault();
+        const searchInput =
+          document.querySelector('input[data-explorer-search="true"]') ||
+          document.querySelector('input[placeholder^="Filter paths"]');
+        if (searchInput instanceof HTMLInputElement) {
+          searchInput.focus();
+          searchInput.select();
+        }
+        return;
+      }
+
+      if (e.key === "[" || e.key === "]") {
+        e.preventDefault();
+        window.dispatchEvent(
+          new CustomEvent("crx-wb:step-sink", {
+            detail: { delta: e.key === "[" ? -1 : 1 },
+          })
+        );
+        return;
+      }
+
+      if (inCodeMirror) return;
+
+      if (e.key === "ArrowUp" || e.key === "ArrowDown") {
+        e.preventDefault();
+        const rowEls = Array.from(document.querySelectorAll("[data-file-path]"));
+        const delta = e.key === "ArrowDown" ? 1 : -1;
+
+        if (rowEls.length > 0) {
+          const currentIdx = rowEls.findIndex(
+            (el) => el.getAttribute("data-file-path") === store.activePath
+          );
+          const nextIdx =
+            currentIdx === -1
+              ? delta > 0
+                ? 0
+                : rowEls.length - 1
+              : Math.min(rowEls.length - 1, Math.max(0, currentIdx + delta));
+          const nextEl = rowEls[nextIdx];
+          const nextPath = nextEl?.getAttribute("data-file-path");
+          if (nextPath) {
+            store.setActivePath(nextPath);
+            nextEl.scrollIntoView({ block: "nearest" });
+          }
+          return;
+        }
+
+        // Fallback if Explorer rows lack data-file-path
+        const files = store.report.files ?? [];
+        if (files.length === 0) return;
+        const idx = files.findIndex((f) => f.path === store.activePath);
+        const nextIdx =
+          idx === -1
+            ? delta > 0
+              ? 0
+              : files.length - 1
+            : Math.min(files.length - 1, Math.max(0, idx + delta));
+        store.setActivePath(files[nextIdx].path);
+        return;
+      }
+
+      if (e.key === " " || e.code === "Space") {
+        if (isInteractiveControlElement(e.target)) return;
+        if (store.activePath) {
+          e.preventDefault();
+          store.toggleFileSelection(store.activePath);
+        }
+      }
+    };
+
+    window.addEventListener("keydown", onKeyDown);
+    return () => window.removeEventListener("keydown", onKeyDown);
+  }, []);
+
+  // Pointer-capture pane splitter handlers (local state at 60 FPS; commit to storage on pointerup)
+  const startPaneResize = (side) => (e) => {
+    if (e.button !== 0) return;
+    e.preventDefault();
+    e.currentTarget.setPointerCapture(e.pointerId);
+
+    const startWidth = side === "left" ? leftPaneWidth : rightPaneWidth;
+    resizeSessionRef.current = {
+      side,
+      pointerId: e.pointerId,
+      startX: e.clientX,
+      startWidth,
+      latestWidth: startWidth,
+    };
+
+    setActiveResizeSide(side);
+    if (side === "left") {
+      setLiveLeftWidth(startWidth);
+    } else {
+      setLiveRightWidth(startWidth);
+    }
+  };
+
+  const handlePanePointerMove = (e) => {
+    const session = resizeSessionRef.current;
+    if (!session || session.pointerId !== e.pointerId) return;
+
+    const dx = e.clientX - session.startX;
+    if (session.side === "left") {
+      const dynamicMax = Math.max(
+        PANE_WIDTH_LIMITS.LEFT_MIN,
+        Math.min(
+          PANE_WIDTH_LIMITS.LEFT_MAX,
+          window.innerWidth - rightPaneWidth - MIN_CENTER_PANE_WIDTH - 10
+        )
+      );
+      const next = Math.round(
+        Math.min(dynamicMax, Math.max(PANE_WIDTH_LIMITS.LEFT_MIN, session.startWidth + dx))
+      );
+      session.latestWidth = next;
+      setLiveLeftWidth(next);
+    } else {
+      const dynamicMax = Math.max(
+        PANE_WIDTH_LIMITS.RIGHT_MIN,
+        Math.min(
+          PANE_WIDTH_LIMITS.RIGHT_MAX,
+          window.innerWidth - leftPaneWidth - MIN_CENTER_PANE_WIDTH - 10
+        )
+      );
+      const next = Math.round(
+        Math.min(dynamicMax, Math.max(PANE_WIDTH_LIMITS.RIGHT_MIN, session.startWidth - dx))
+      );
+      session.latestWidth = next;
+      setLiveRightWidth(next);
+    }
+  };
+
+  const finishPaneResize = (e) => {
+    const session = resizeSessionRef.current;
+    if (!session || session.pointerId !== e.pointerId) return;
+
+    if (e.currentTarget.hasPointerCapture(e.pointerId)) {
+      e.currentTarget.releasePointerCapture(e.pointerId);
+    }
+
+    if (session.side === "left") {
+      setLeftPaneWidth(session.latestWidth);
+      setLiveLeftWidth(null);
+    } else {
+      setRightPaneWidth(session.latestWidth);
+      setLiveRightWidth(null);
+    }
+
+    resizeSessionRef.current = null;
+    setActiveResizeSide(null);
+  };
+
   const progressPercent = Math.min(100, Math.max(0, progress?.percent ?? 0));
+  const displayedLeftWidth = liveLeftWidth ?? leftPaneWidth;
+  const displayedRightWidth = liveRightWidth ?? rightPaneWidth;
 
   return (
     <div className="flex h-screen w-screen flex-col overflow-hidden bg-slate-950 text-slate-200">
@@ -337,7 +551,7 @@ export default function App() {
         onChange={handleFolderSelected}
       />
 
-      {isDragging && (
+      {isDraggingFile && (
         <div className="pointer-events-none fixed inset-0 z-50 flex items-center justify-center border-4 border-dashed border-sky-400 bg-slate-950/90">
           <div className="flex flex-col items-center gap-3 text-center">
             <Upload className="h-10 w-10 text-sky-400" />
@@ -412,8 +626,9 @@ export default function App() {
                 Drop a Chrome Extension (.crx, .zip, or unpacked folder)
               </h1>
               <p className="mt-1.5 text-xs leading-relaxed text-slate-400">
-                100% client-side CRX3/CRX2 unpacking, priority-grouped explorer, vendor/locale
-                Trojan API scanning, Acorn AST cross-context tracing, and Gemini XML bundling.
+                100% client-side CRX3/CRX2 unpacking, priority-grouped explorer, MV3 DNR ruleset
+                auditor, vendor/locale Trojan API scanning, Acorn AST cross-context tracing, and
+                Gemini XML bundling.
               </p>
             </div>
             <div className="mt-1 flex flex-wrap items-center justify-center gap-2.5">
@@ -446,9 +661,52 @@ export default function App() {
           </div>
         </main>
       ) : (
-        <main className="grid min-h-0 flex-1 grid-cols-[310px_minmax(360px,1fr)_380px] overflow-hidden">
+        <main
+          className={`grid min-h-0 flex-1 overflow-hidden ${
+            activeResizeSide ? "select-none" : ""
+          }`}
+          style={{
+            gridTemplateColumns: `${displayedLeftWidth}px 5px minmax(${MIN_CENTER_PANE_WIDTH}px, 1fr) 5px ${displayedRightWidth}px`,
+          }}
+        >
           <PackageExplorer />
+
+          <div
+            role="separator"
+            aria-orientation="vertical"
+            aria-label="Resize Package Explorer pane"
+            title="Drag to resize · Double-click to reset pane widths"
+            onPointerDown={startPaneResize("left")}
+            onPointerMove={handlePanePointerMove}
+            onPointerUp={finishPaneResize}
+            onPointerCancel={finishPaneResize}
+            onDoubleClick={resetPaneWidths}
+            className={`cursor-col-resize transition-colors ${
+              activeResizeSide === "left"
+                ? "bg-sky-500"
+                : "bg-slate-800 hover:bg-sky-500/70"
+            }`}
+          />
+
           <CodeViewer />
+
+          <div
+            role="separator"
+            aria-orientation="vertical"
+            aria-label="Resize Triage Inspector pane"
+            title="Drag to resize · Double-click to reset pane widths"
+            onPointerDown={startPaneResize("right")}
+            onPointerMove={handlePanePointerMove}
+            onPointerUp={finishPaneResize}
+            onPointerCancel={finishPaneResize}
+            onDoubleClick={resetPaneWidths}
+            className={`cursor-col-resize transition-colors ${
+              activeResizeSide === "right"
+                ? "bg-sky-500"
+                : "bg-slate-800 hover:bg-sky-500/70"
+            }`}
+          />
+
           <TriagePanel />
         </main>
       )}

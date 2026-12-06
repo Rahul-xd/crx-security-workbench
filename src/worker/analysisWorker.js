@@ -5,6 +5,7 @@ import {
   forceScanFile,
   rebuildDerivedPackageData,
 } from "../engine/runPipeline.js";
+import { searchCachedFiles } from "../engine/globalSearch.js";
 
 // Stateful worker cache for the active package (cleared on new load or CLOSE_PACKAGE)
 let packageCache = null;
@@ -154,6 +155,49 @@ self.onmessage = async (event) => {
         updatedFile: mutationResult.file,
         warning: mutationResult.warning,
         ...derived,
+      });
+    } catch (err) {
+      self.postMessage({
+        type: "ERROR",
+        requestId,
+        error: err instanceof Error ? err.message : String(err),
+      });
+    }
+    return;
+  }
+
+  if (msg.type === "SEARCH_FILES") {
+    const {
+      requestId,
+      query = "",
+      isRegex = false,
+      caseSensitive = false,
+      wholeWord = false,
+      scope = "all",
+      selectedPaths = null,
+    } = msg;
+
+    try {
+      if (!packageCache) {
+        throw new Error("No active package is cached in the worker.");
+      }
+      const files = packageCache.fileOrder
+        .map((p) => packageCache.filesByPath.get(p))
+        .filter(Boolean);
+
+      const result = searchCachedFiles(files, {
+        query,
+        isRegex,
+        caseSensitive,
+        wholeWord,
+        scope,
+        selectedPaths,
+      });
+
+      self.postMessage({
+        type: "SEARCH_RESULT",
+        requestId,
+        result,
       });
     } catch (err) {
       self.postMessage({
