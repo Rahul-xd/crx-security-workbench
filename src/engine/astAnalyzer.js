@@ -3,6 +3,8 @@ import * as acornLoose from "acorn-loose";
 import * as acornWalk from "acorn-walk";
 import { normalizePath } from "./manifestAuditor.js";
 
+const MAX_MEMBER_RESOLVE_DEPTH = 64;
+
 const KEY_PROP_NAMES = new Set([
   "type",
   "action",
@@ -50,6 +52,214 @@ const PRIVILEGED_SINKS = [
   "chrome.proxy",
   "chrome.offscreen",
 ];
+
+// Strict member allowlists for normalizing bundler/webextension-polyfill wrappers
+// (e.g. K.default.runtime.sendMessage, r.Z.storage.local.set, o.ZP.cookies.getAll, e.tabs.query)
+const STORAGE_AREAS = new Set(["local", "sync", "session", "managed"]);
+const STORAGE_AREA_METHODS = new Set([
+  "get",
+  "set",
+  "remove",
+  "clear",
+  "getBytesInUse",
+  "setAccessLevel",
+  "onChanged",
+]);
+const EVENT_METHODS = new Set([
+  "addListener",
+  "removeListener",
+  "hasListener",
+  "hasListeners",
+]);
+const COOKIE_STRING_GUARD_METHODS = new Set(["get", "set", "remove"]);
+
+// Map<string, Set<string>> prevents Object.prototype key collisions (toString, constructor, valueOf)
+const CHROME_NAMESPACE_METHODS = new Map([
+  [
+    "runtime",
+    new Set([
+      "sendMessage",
+      "onMessage",
+      "onMessageExternal",
+      "connect",
+      "onConnect",
+      "onConnectExternal",
+      "connectNative",
+      "sendNativeMessage",
+      "getURL",
+      "getManifest",
+      "setUninstallURL",
+      "getBackgroundPage",
+      "openOptionsPage",
+      "getPlatformInfo",
+      "getPackageDirectoryEntry",
+      "reload",
+      "requestUpdateCheck",
+      "restart",
+      "restartAfterDelay",
+      "getContexts",
+      "onInstalled",
+      "onStartup",
+      "onSuspend",
+      "onSuspendCanceled",
+      "onUpdateAvailable",
+      "onRestartRequired",
+    ]),
+  ],
+  [
+    "tabs",
+    new Set([
+      "query",
+      "getCurrent",
+      "create",
+      "update",
+      "remove",
+      "reload",
+      "duplicate",
+      "sendMessage",
+      "connect",
+      "executeScript",
+      "insertCSS",
+      "removeCSS",
+      "captureVisibleTab",
+      "onCreated",
+      "onUpdated",
+      "onRemoved",
+      "onActivated",
+    ]),
+  ],
+  [
+    "cookies",
+    new Set([
+      "get",
+      "getAll",
+      "set",
+      "remove",
+      "getAllCookieStores",
+      "onChanged",
+    ]),
+  ],
+  [
+    "history",
+    new Set([
+      "search",
+      "getVisits",
+      "addUrl",
+      "deleteUrl",
+      "deleteRange",
+      "deleteAll",
+      "onVisited",
+      "onVisitRemoved",
+    ]),
+  ],
+  [
+    "downloads",
+    new Set([
+      "download",
+      "search",
+      "pause",
+      "resume",
+      "cancel",
+      "erase",
+      "open",
+      "show",
+      "showDefaultFolder",
+      "removeFile",
+      "acceptDanger",
+      "setShelfEnabled",
+      "setUiOptions",
+      "getFileIcon",
+      "onCreated",
+      "onChanged",
+      "onErased",
+      "onDeterminingFilename",
+    ]),
+  ],
+  [
+    "webRequest",
+    new Set([
+      "onBeforeRequest",
+      "onBeforeSendHeaders",
+      "onSendHeaders",
+      "onHeadersReceived",
+      "onAuthRequired",
+      "onResponseStarted",
+      "onBeforeRedirect",
+      "onCompleted",
+      "onErrorOccurred",
+      "handlerBehaviorChanged",
+    ]),
+  ],
+  [
+    "declarativeNetRequest",
+    new Set([
+      "updateDynamicRules",
+      "getDynamicRules",
+      "updateSessionRules",
+      "getSessionRules",
+      "updateEnabledRulesets",
+      "getEnabledRulesets",
+      "updateStaticRules",
+      "getDisabledRuleIds",
+      "getAvailableStaticRuleCount",
+      "isRegexSupported",
+      "getMatchedRules",
+      "setExtensionActionOptions",
+      "testMatchOutcome",
+      "onRuleMatchedDebug",
+    ]),
+  ],
+  [
+    "scripting",
+    new Set([
+      "executeScript",
+      "insertCSS",
+      "removeCSS",
+      "registerContentScripts",
+      "unregisterContentScripts",
+      "getRegisteredContentScripts",
+      "updateContentScripts",
+    ]),
+  ],
+  ["offscreen", new Set(["createDocument", "closeDocument", "hasDocument"])],
+  [
+    "debugger",
+    new Set([
+      "attach",
+      "detach",
+      "sendCommand",
+      "getTargets",
+      "onEvent",
+      "onDetach",
+    ]),
+  ],
+  ["proxy", new Set(["settings", "onProxyError"])],
+]);
+
+// Namespaces safe to alias when accessed directly on any polyfill object (e.g., const dnr = e.declarativeNetRequest)
+const UNAMBIGUOUS_CHROME_NAMESPACES = new Set([
+  "declarativeNetRequest",
+  "webRequest",
+  "webNavigation",
+  "scripting",
+  "offscreen",
+  "contextMenus",
+  "sidePanel",
+  "browsingData",
+  "tabCapture",
+  "desktopCapture",
+  "pageCapture",
+  "topSites",
+  "userScripts",
+  "contentSettings",
+]);
+
+// All recognized Chrome namespaces safe to alias when explicitly behind `.default.<ns>` (webextension-polyfill ESM)
+const POLYFILL_DEFAULT_CHROME_NAMESPACES = new Set([
+  "storage",
+  ...CHROME_NAMESPACE_METHODS.keys(),
+  ...UNAMBIGUOUS_CHROME_NAMESPACES,
+]);
 
 const DOM_SINK_PROPS = new Set(["innerHTML", "outerHTML", "insertAdjacentHTML"]);
 const EXTENSION_ID_RE = /^[a-p]{32}$/;
@@ -114,7 +324,11 @@ function walkSimple(ast, visitors) {
       for (let i = 0; i < node.length; i++) visit(node[i]);
       return;
     }
-    if (typeof node.type === "string" && typeof visitors[node.type] === "function") {
+    if (
+      typeof node.type === "string" &&
+      Object.hasOwn(visitors, node.type) &&
+      typeof visitors[node.type] === "function"
+    ) {
       visitors[node.type](node);
     }
     const keys = Object.keys(node);
@@ -127,12 +341,14 @@ function walkSimple(ast, visitors) {
   })(ast);
 }
 
-function resolveMemberPath(node, aliases) {
-  if (!node) return null;
-  if (node.type === "ChainExpression") return resolveMemberPath(node.expression, aliases);
+function resolveMemberPath(node, aliases, depth = 0) {
+  if (!node || depth > MAX_MEMBER_RESOLVE_DEPTH) return null;
+  if (node.type === "ChainExpression") {
+    return resolveMemberPath(node.expression, aliases, depth + 1);
+  }
   if (node.type === "Identifier") return aliases.get(node.name) ?? node.name;
   if (node.type === "MemberExpression") {
-    const obj = resolveMemberPath(node.object, aliases);
+    const obj = resolveMemberPath(node.object, aliases, depth + 1);
     if (!obj) return null;
     if (!node.computed && node.property?.type === "Identifier") {
       return `${obj}.${node.property.name}`;
@@ -149,11 +365,112 @@ function resolveMemberPath(node, aliases) {
   return null;
 }
 
-function normalizeApi(path) {
+function getCallArgs(callNode) {
+  return Array.isArray(callNode?.arguments) ? callNode.arguments : [];
+}
+
+function isStringFirstArg(callNode) {
+  const firstArg = getCallArgs(callNode)[0];
+  if (!firstArg) return false;
+  if (firstArg.type === "Literal" && typeof firstArg.value === "string") {
+    return true;
+  }
+  if (firstArg.type === "TemplateLiteral") {
+    return true;
+  }
+  return false;
+}
+
+/**
+ * Normalizes direct `chrome.*`/`browser.*` paths as well as bundled/polyfilled receiver
+ * paths (`K.default.<ns>.<method>`, `r.Z.<ns>.<method>`, `o.ZP.<ns>.<method>`, `e.<ns>.<method>`)
+ * into canonical `chrome.<ns>.<method>` strings using strict namespace method allowlists.
+ */
+function normalizeApi(path, callNode = null) {
   if (!path) return "";
-  return path
+  const cleaned = path
     .replace(/^(globalThis|self|window)\./, "")
-    .replace(/^browser\./, "chrome.");
+    .replace(/^browser(?=\.|$)/, "chrome");
+
+  if (cleaned === "chrome" || cleaned.startsWith("chrome.")) {
+    return cleaned;
+  }
+
+  const parts = cleaned.split(".");
+  if (parts.length < 3) {
+    return cleaned;
+  }
+
+  for (let i = 1; i < parts.length - 1; i++) {
+    const ns = parts[i];
+    const member = parts[i + 1];
+    const subMember = parts[i + 2];
+
+    if (ns === "storage") {
+      if (STORAGE_AREAS.has(member)) {
+        if (!subMember || STORAGE_AREA_METHODS.has(subMember)) {
+          return `chrome.${parts.slice(i).join(".")}`;
+        }
+      } else if (member === "onChanged") {
+        if (!subMember || EVENT_METHODS.has(subMember)) {
+          return `chrome.${parts.slice(i).join(".")}`;
+        }
+      }
+      continue;
+    }
+
+    const allowedMembers = CHROME_NAMESPACE_METHODS.get(ns);
+    if (!allowedMembers || !allowedMembers.has(member)) {
+      continue;
+    }
+
+    // js-cookie guard: non-chrome/browser cookies.get/set/remove with a string first arg is not Chrome Cookies API
+    if (
+      ns === "cookies" &&
+      COOKIE_STRING_GUARD_METHODS.has(member) &&
+      !subMember &&
+      isStringFirstArg(callNode)
+    ) {
+      return cleaned;
+    }
+
+    return `chrome.${parts.slice(i).join(".")}`;
+  }
+
+  return cleaned;
+}
+
+/**
+ * Resolves a Pass-1 VariableDeclarator RHS into a canonical `chrome.*` alias target.
+ * Guards bare namespace aliasing to `chrome`/`browser`, `.default.<chromeNs>`, or
+ * unambiguous Chrome namespaces so generic objects like `router.history` are never aliased.
+ */
+function resolveAliasedChromeTarget(target) {
+  if (!target) return null;
+
+  const normalized = normalizeApi(target);
+  if (normalized === "chrome" || normalized.startsWith("chrome.")) {
+    return normalized;
+  }
+
+  const cleaned = target.replace(/^(globalThis|self|window)\./, "");
+  const parts = cleaned.split(".");
+  if (parts.length < 2) {
+    return null;
+  }
+
+  const lastPart = parts[parts.length - 1];
+  const prevPart = parts[parts.length - 2];
+
+  if (prevPart === "default" && POLYFILL_DEFAULT_CHROME_NAMESPACES.has(lastPart)) {
+    return `chrome.${lastPart}`;
+  }
+
+  if (UNAMBIGUOUS_CHROME_NAMESPACES.has(lastPart)) {
+    return `chrome.${lastPart}`;
+  }
+
+  return null;
 }
 
 function isLikelyTargetOriginArg(argNode, aliases) {
@@ -196,8 +513,9 @@ function isWindowPostMessageCall(callNode, rawCallee, api, aliases) {
   if (EXPLICIT_WINDOW_POSTMESSAGE_RE.test(rawCallee) || EXPLICIT_WINDOW_POSTMESSAGE_RE.test(api)) {
     return true;
   }
-  if ((callNode.arguments?.length ?? 0) >= 2) {
-    return isLikelyTargetOriginArg(callNode.arguments[1], aliases);
+  const args = getCallArgs(callNode);
+  if (args.length >= 2 && args[1]) {
+    return isLikelyTargetOriginArg(args[1], aliases);
   }
   return false;
 }
@@ -212,7 +530,7 @@ function extractKeysFromPayload(argNode) {
 
   if (argNode.type === "ObjectExpression") {
     for (const prop of argNode.properties ?? []) {
-      if (prop.type !== "Property") continue;
+      if (!prop || prop.type !== "Property") continue;
       const keyName = prop.key?.type === "Identifier" ? prop.key.name : prop.key?.value;
       if (typeof keyName === "string" && KEY_PROP_NAMES.has(keyName)) {
         if (
@@ -237,14 +555,14 @@ function extractStorageKeys(argNode) {
 
   if (argNode.type === "ArrayExpression") {
     const items = (argNode.elements ?? [])
-      .filter((e) => e?.type === "Literal" && typeof e.value === "string" && e.value.length > 0)
+      .filter((e) => e && e.type === "Literal" && typeof e.value === "string" && e.value.length > 0)
       .map((e) => e.value);
     return items.length > 0 ? [...new Set(items)] : ["*"];
   }
 
   if (argNode.type === "ObjectExpression") {
     const props = (argNode.properties ?? [])
-      .filter((p) => p.type === "Property")
+      .filter((p) => p && p.type === "Property")
       .map((p) => (p.key?.type === "Identifier" ? p.key.name : String(p.key?.value ?? "")))
       .filter(Boolean);
     return props.length > 0 ? [...new Set(props)] : ["*"];
@@ -315,12 +633,21 @@ function inspectHandlerBody(handlerNode, aliases) {
 
   walkSimple(handlerNode, {
     SwitchCase(node) {
-      if (node.test?.type === "Literal" && typeof node.test.value === "string" && node.test.value.length > 0) {
+      if (
+        node.test?.type === "Literal" &&
+        typeof node.test.value === "string" &&
+        node.test.value.length > 0
+      ) {
         keys.add(node.test.value);
       }
     },
     BinaryExpression(node) {
-      if (node.operator !== "===" && node.operator !== "==" && node.operator !== "!==" && node.operator !== "!=") {
+      if (
+        node.operator !== "===" &&
+        node.operator !== "==" &&
+        node.operator !== "!==" &&
+        node.operator !== "!="
+      ) {
         return;
       }
       const leftPath = resolveMemberPath(node.left, aliases) ?? "";
@@ -337,7 +664,10 @@ function inspectHandlerBody(handlerNode, aliases) {
       if (lit && (KEY_PROP_NAMES.has(leftProp) || KEY_PROP_NAMES.has(rightProp))) {
         keys.add(lit);
       }
-      if (/\.(origin|source|id|url)$/.test(leftPath) || /\.(origin|source|id|url)$/.test(rightPath)) {
+      if (
+        /\.(origin|source|id|url)$/.test(leftPath) ||
+        /\.(origin|source|id|url)$/.test(rightPath)
+      ) {
         checksOriginOrSource = true;
       }
     },
@@ -360,7 +690,7 @@ function inspectHandlerBody(handlerNode, aliases) {
       }
     },
     CallExpression(node) {
-      const callee = normalizeApi(resolveMemberPath(node.callee, aliases));
+      const callee = normalizeApi(resolveMemberPath(node.callee, aliases), node);
       for (const sink of PRIVILEGED_SINKS) {
         if (callee === sink || callee.startsWith(`${sink}.`)) {
           sinks.add(callee);
@@ -368,7 +698,7 @@ function inspectHandlerBody(handlerNode, aliases) {
       }
     },
     NewExpression(node) {
-      const callee = normalizeApi(resolveMemberPath(node.callee, aliases));
+      const callee = normalizeApi(resolveMemberPath(node.callee, aliases), node);
       if (callee === "XMLHttpRequest" || callee === "WebSocket" || callee === "Function") {
         sinks.add(callee);
       }
@@ -391,11 +721,14 @@ function detectWrapperBody(fnName, bodyNode, aliases, messageWrappers) {
     CallExpression(node) {
       const rawCallee = resolveMemberPath(node.callee, aliases);
       if (!rawCallee) return;
-      const api = normalizeApi(rawCallee);
+      const api = normalizeApi(rawCallee, node);
       if (api === "chrome.runtime.sendMessage" || api === "chrome.tabs.sendMessage") {
         messageWrappers.set(fnName, { channel: "runtime.message", wrappedApi: api });
       } else if (isWindowPostMessageCall(node, rawCallee, api, aliases)) {
-        messageWrappers.set(fnName, { channel: "window.message", wrappedApi: "window.postMessage" });
+        messageWrappers.set(fnName, {
+          channel: "window.message",
+          wrappedApi: "window.postMessage",
+        });
       }
     },
   });
@@ -495,8 +828,9 @@ export function extractUrlsFromCss(filePath, cssContent, primaryContext = "UNKNO
 
 /**
  * Single-pass Acorn (+ acorn-loose fallback) analyzer extracting sinks, bridge endpoints,
- * chrome/browser aliases, custom wrapper functions, boundary findings, string + TemplateLiteral
- * URLs (all retained for reactive urlClassifier.js triage), and dynamic injections.
+ * chrome/browser + webextension-polyfill aliases, custom wrapper functions, boundary findings,
+ * string + TemplateLiteral URLs (all retained for reactive urlClassifier.js triage),
+ * and dynamic injections.
  */
 export function analyzeJavaScriptFile(filePath, code, primaryContext) {
   const { ast, parseMode } = parseSafe(code);
@@ -547,19 +881,21 @@ export function analyzeJavaScriptFile(filePath, code, primaryContext) {
       file: filePath,
       line: 1,
       context: primaryContext,
-      message: "File required acorn-loose syntax recovery; inspect manually for obfuscation or syntax quirks.",
+      message:
+        "File required acorn-loose syntax recovery; inspect manually for obfuscation or syntax quirks.",
     });
   }
 
-  // Pass 1: Collect chrome/browser aliases, simple destructuring, and custom sendMessage wrappers
+  // Pass 1: Collect chrome/browser/polyfill aliases, simple destructuring, and custom sendMessage wrappers
   walkSimple(ast, {
     VariableDeclarator(node) {
       if (!node.init) return;
 
       if (node.id?.type === "Identifier") {
         const target = resolveMemberPath(node.init, aliases);
-        if (target && /^(globalThis\.|self\.|window\.)?(chrome|browser)\b/.test(target)) {
-          aliases.set(node.id.name, normalizeApi(target));
+        const aliasedTarget = resolveAliasedChromeTarget(target);
+        if (aliasedTarget) {
+          aliases.set(node.id.name, aliasedTarget);
         } else if (
           node.init.type === "ArrowFunctionExpression" ||
           node.init.type === "FunctionExpression"
@@ -568,10 +904,11 @@ export function analyzeJavaScriptFile(filePath, code, primaryContext) {
         }
       } else if (node.id?.type === "ObjectPattern") {
         const target = resolveMemberPath(node.init, aliases);
-        if (target && /^(globalThis\.|self\.|window\.)?(chrome|browser)\b/.test(target)) {
-          const base = normalizeApi(target);
+        const base = resolveAliasedChromeTarget(target);
+        if (base) {
           for (const prop of node.id.properties ?? []) {
             if (
+              prop &&
               prop.type === "Property" &&
               prop.key?.type === "Identifier" &&
               prop.value?.type === "Identifier"
@@ -647,7 +984,7 @@ export function analyzeJavaScriptFile(filePath, code, primaryContext) {
     },
 
     NewExpression(node) {
-      const callee = normalizeApi(resolveMemberPath(node.callee, aliases));
+      const callee = normalizeApi(resolveMemberPath(node.callee, aliases), node);
       const line = node.loc?.start.line ?? 1;
       const column = node.loc?.start.column ?? 0;
 
@@ -659,7 +996,8 @@ export function analyzeJavaScriptFile(filePath, code, primaryContext) {
           file: filePath,
           line,
           context: primaryContext,
-          message: "new Function() dynamically compiles code (MV3 Remotely Hosted Code / CSP red flag).",
+          message:
+            "new Function() dynamically compiles code (MV3 Remotely Hosted Code / CSP red flag).",
         });
       } else if (callee === "WebSocket" || callee === "XMLHttpRequest") {
         addSink(line, column, `new ${callee}()`, "NETWORK", "MEDIUM");
@@ -670,7 +1008,10 @@ export function analyzeJavaScriptFile(filePath, code, primaryContext) {
       const rawCallee = resolveMemberPath(node.callee, aliases);
       if (!rawCallee) return;
 
-      const api = normalizeApi(rawCallee);
+      const api = normalizeApi(rawCallee, node);
+      const args = getCallArgs(node);
+      const arg0 = args[0] ?? null;
+      const arg1 = args[1] ?? null;
       const line = node.loc?.start.line ?? 1;
       const column = node.loc?.start.column ?? 0;
 
@@ -712,10 +1053,11 @@ export function analyzeJavaScriptFile(filePath, code, primaryContext) {
         });
       } else if (api === "importScripts") {
         addSink(line, column, "importScripts()", "RHC/EVAL", "HIGH");
-        const hasRemoteOrDynamic = (node.arguments ?? []).some(
+        const hasRemoteOrDynamic = args.some(
           (arg) =>
-            arg.type !== "Literal" ||
-            (typeof arg.value === "string" && /^https?:\/\//i.test(arg.value))
+            Boolean(arg) &&
+            (arg.type !== "Literal" ||
+              (typeof arg.value === "string" && /^https?:\/\//i.test(arg.value)))
         );
         if (hasRemoteOrDynamic) {
           findings.push({
@@ -729,8 +1071,8 @@ export function analyzeJavaScriptFile(filePath, code, primaryContext) {
         }
       } else if (
         (api === "setTimeout" || api === "setInterval") &&
-        node.arguments[0]?.type === "Literal" &&
-        typeof node.arguments[0].value === "string"
+        arg0?.type === "Literal" &&
+        typeof arg0.value === "string"
       ) {
         addSink(line, column, `${api}(string)`, "RHC/EVAL", "HIGH");
         findings.push({
@@ -743,9 +1085,9 @@ export function analyzeJavaScriptFile(filePath, code, primaryContext) {
         });
       } else if (
         api === "document.createElement" &&
-        node.arguments[0]?.type === "Literal" &&
-        typeof node.arguments[0].value === "string" &&
-        node.arguments[0].value.toLowerCase() === "scr" + "ipt"
+        arg0?.type === "Literal" &&
+        typeof arg0.value === "string" &&
+        arg0.value.toLowerCase() === "scr" + "ipt"
       ) {
         addSink(line, column, 'createElement("scr' + 'ipt")', "RHC/EVAL", "HIGH");
       } else if (api === "$.getScript" || api === "jQuery.getScript") {
@@ -772,7 +1114,8 @@ export function analyzeJavaScriptFile(filePath, code, primaryContext) {
       } else if (api === "document.write" || api === "document.writeln") {
         addSink(line, column, api, "DOM", "MEDIUM");
       } else if (api.startsWith("navigator.clipboard.")) {
-        const isRead = api === "navigator.clipboard.read" || api === "navigator.clipboard.readText";
+        const isRead =
+          api === "navigator.clipboard.read" || api === "navigator.clipboard.readText";
         addSink(line, column, api, "DOM", isRead ? "HIGH" : "MEDIUM");
       } else if (api === "fetch" || api === "navigator.sendBeacon") {
         addSink(line, column, api, "NETWORK", "MEDIUM");
@@ -800,18 +1143,15 @@ export function analyzeJavaScriptFile(filePath, code, primaryContext) {
       // A. Runtime & Tab Messaging Senders (Direct + Custom Wrappers)
       if (api === "chrome.runtime.sendMessage" || api === "chrome.tabs.sendMessage") {
         addSink(line, column, api, "BRIDGE", "INFO");
-        const firstArg = node.arguments[0];
         const isExtIdTarget =
           api === "chrome.runtime.sendMessage" &&
-          node.arguments.length >= 2 &&
-          firstArg?.type === "Literal" &&
-          typeof firstArg.value === "string" &&
-          EXTENSION_ID_RE.test(firstArg.value);
+          args.length >= 2 &&
+          arg0?.type === "Literal" &&
+          typeof arg0.value === "string" &&
+          EXTENSION_ID_RE.test(arg0.value);
 
         const payloadArg =
-          api === "chrome.tabs.sendMessage" || isExtIdTarget
-            ? node.arguments[1]
-            : firstArg;
+          api === "chrome.tabs.sendMessage" || isExtIdTarget ? arg1 : arg0;
 
         pushEndpoint(
           isExtIdTarget ? "external.message" : "runtime.message",
@@ -824,7 +1164,7 @@ export function analyzeJavaScriptFile(filePath, code, primaryContext) {
         pushEndpoint(
           wrapped.channel,
           "sender",
-          extractKeysFromPayload(node.arguments[0]),
+          extractKeysFromPayload(arg0),
           [],
           `${api} -> ${wrapped.wrappedApi}`
         );
@@ -837,7 +1177,7 @@ export function analyzeJavaScriptFile(filePath, code, primaryContext) {
       ) {
         addSink(line, column, api, "BRIDGE", "INFO");
         const isExternal = api.includes("External");
-        const info = inspectHandlerBody(node.arguments[0], aliases);
+        const info = inspectHandlerBody(arg0, aliases);
         pushEndpoint(
           isExternal ? "external.message" : "runtime.message",
           "receiver",
@@ -872,7 +1212,7 @@ export function analyzeJavaScriptFile(filePath, code, primaryContext) {
       // C. Long-Lived Ports
       if (api === "chrome.runtime.connect" || api === "chrome.tabs.connect") {
         addSink(line, column, api, "BRIDGE", "INFO");
-        const infoArg = api === "chrome.tabs.connect" ? node.arguments[1] : node.arguments[0];
+        const infoArg = api === "chrome.tabs.connect" ? arg1 : arg0;
         pushEndpoint("runtime.port", "sender", extractKeysFromPayload(infoArg));
       }
       if (
@@ -881,7 +1221,7 @@ export function analyzeJavaScriptFile(filePath, code, primaryContext) {
       ) {
         addSink(line, column, api, "BRIDGE", "INFO");
         const isExternal = api.includes("External");
-        const info = inspectHandlerBody(node.arguments[0], aliases);
+        const info = inspectHandlerBody(arg0, aliases);
         pushEndpoint("runtime.port", "receiver", info.keys, info.sinks, api, info);
 
         if (isExternal && !info.checksOriginOrSource) {
@@ -900,15 +1240,23 @@ export function analyzeJavaScriptFile(filePath, code, primaryContext) {
       if (isWindowPostMessageCall(node, rawCallee, api, aliases)) {
         const displayApi = api === "postMessage" ? "window.postMessage" : api;
         addSink(line, column, displayApi, "BRIDGE", "INFO");
-        pushEndpoint("window.message", "sender", extractKeysFromPayload(node.arguments[0]), [], displayApi);
+        pushEndpoint(
+          "window.message",
+          "sender",
+          extractKeysFromPayload(arg0),
+          [],
+          displayApi
+        );
       }
       if (
-        (api === "addEventListener" || api === "window.addEventListener" || api === "self.addEventListener") &&
-        node.arguments[0]?.type === "Literal" &&
-        node.arguments[0].value === "message"
+        (api === "addEventListener" ||
+          api === "window.addEventListener" ||
+          api === "self.addEventListener") &&
+        arg0?.type === "Literal" &&
+        arg0.value === "message"
       ) {
         addSink(line, column, 'addEventListener("message")', "BRIDGE", "INFO");
-        const info = inspectHandlerBody(node.arguments[1], aliases);
+        const info = inspectHandlerBody(arg1, aliases);
         pushEndpoint("window.message", "receiver", info.keys, info.sinks, api, info);
 
         if (!info.checksOriginOrSource) {
@@ -925,23 +1273,26 @@ export function analyzeJavaScriptFile(filePath, code, primaryContext) {
 
       // E. Shared Storage Bridge
       if (/^chrome\.storage\.(local|sync|session)\.set$/.test(api)) {
-        pushEndpoint("storage", "sender", extractStorageKeys(node.arguments[0]));
+        pushEndpoint("storage", "sender", extractStorageKeys(arg0));
       }
       if (/^chrome\.storage\.(local|sync|session)\.get$/.test(api)) {
-        pushEndpoint("storage", "receiver", extractStorageKeys(node.arguments[0]));
+        pushEndpoint("storage", "receiver", extractStorageKeys(arg0));
       }
       if (api === "chrome.storage.onChanged.addListener") {
         addSink(line, column, api, "BRIDGE", "INFO");
-        const info = inspectHandlerBody(node.arguments[0], aliases);
+        const info = inspectHandlerBody(arg0, aliases);
         pushEndpoint("storage", "receiver", info.keys, info.sinks, api, info);
       }
 
       // F. Dynamic Script Injection & Offscreen Document Context Discovery
-      if (api === "chrome.scripting.executeScript" && node.arguments[0]?.type === "ObjectExpression") {
+      if (
+        api === "chrome.scripting.executeScript" &&
+        arg0?.type === "ObjectExpression"
+      ) {
         let world = "CS_ISOLATED";
         const injectedFiles = [];
-        for (const prop of node.arguments[0].properties ?? []) {
-          if (prop.type !== "Property") continue;
+        for (const prop of arg0.properties ?? []) {
+          if (!prop || prop.type !== "Property") continue;
           const propName = prop.key?.name ?? prop.key?.value;
           if (propName === "world" && prop.value?.value === "MAIN") {
             world = "CS_MAIN";
@@ -960,12 +1311,16 @@ export function analyzeJavaScriptFile(filePath, code, primaryContext) {
       }
 
       if (api === "chrome.tabs.executeScript") {
-        const optsArg = node.arguments.length >= 2 ? node.arguments[1] : node.arguments[0];
+        const optsArg = args.length >= 2 ? arg1 : arg0;
         if (optsArg?.type === "ObjectExpression") {
           for (const prop of optsArg.properties ?? []) {
-            if (prop.type !== "Property") continue;
+            if (!prop || prop.type !== "Property") continue;
             const propName = prop.key?.name ?? prop.key?.value;
-            if (propName === "file" && prop.value?.type === "Literal" && typeof prop.value.value === "string") {
+            if (
+              propName === "file" &&
+              prop.value?.type === "Literal" &&
+              typeof prop.value.value === "string"
+            ) {
               dynamicContexts.push({
                 file: normalizePath(prop.value.value),
                 context: "CS_ISOLATED",
@@ -976,11 +1331,18 @@ export function analyzeJavaScriptFile(filePath, code, primaryContext) {
         }
       }
 
-      if (api === "chrome.offscreen.createDocument" && node.arguments[0]?.type === "ObjectExpression") {
-        for (const prop of node.arguments[0].properties ?? []) {
-          if (prop.type !== "Property") continue;
+      if (
+        api === "chrome.offscreen.createDocument" &&
+        arg0?.type === "ObjectExpression"
+      ) {
+        for (const prop of arg0.properties ?? []) {
+          if (!prop || prop.type !== "Property") continue;
           const propName = prop.key?.name ?? prop.key?.value;
-          if (propName === "url" && prop.value?.type === "Literal" && typeof prop.value.value === "string") {
+          if (
+            propName === "url" &&
+            prop.value?.type === "Literal" &&
+            typeof prop.value.value === "string"
+          ) {
             dynamicContexts.push({
               file: normalizePath(prop.value.value),
               context: "OFFSCREEN",

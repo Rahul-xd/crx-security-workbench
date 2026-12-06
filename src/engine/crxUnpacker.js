@@ -2,15 +2,20 @@ import { unzipSync } from "fflate";
 
 export const UNPACK_LIMITS = {
   MAX_HEADER_BYTES: 10 * 1024 * 1024,             // 10 MB CRX header cap
-  MAX_TOTAL_UNZIPPED: 80 * 1024 * 1024,           // 80 MB total decompressed ceiling
-  MAX_SINGLE_TEXT_BYTES: 5 * 1024 * 1024,         // 5 MB per text file
-  MAX_SINGLE_BINARY_MAGIC_BYTES: 10 * 1024 * 1024, // 10 MB max binary inflate for magic bytes
-  MAX_ENTRIES: 10000,
+  MAX_DECLARED_ARCHIVE_BYTES: 1024 * 1024 * 1024, // 1 GB total archive ceiling (supports 250 MB+ official CRXs)
+  MAX_INFLATED_BYTES: 300 * 1024 * 1024,          // 300 MB RAM safety cap on actually inflated entries
+  MAX_SINGLE_TEXT_BYTES: 5 * 1024 * 1024,         // 5 MB single text file skip cap
+  MAX_BINARY_MAGIC_BYTES: 256 * 1024,             // 256 KB cap for inflating binaries to read magic bytes
+  MAX_ENTRIES: 15000,
+  MAX_INFLATED_RATIO: 200,                        // Blocks decompression bombs (>200x on >512 KB inflated entries)
 };
 
+const RATIO_CHECK_MIN_BYTES = 512 * 1024;
+const MAX_MANIFEST_PEEK_BYTES = 2 * 1024 * 1024;
 const TEXT_EXT_RE = /\.(js|mjs|cjs|json|html|htm|css|ts|jsx|tsx|xml|txt|md|svg|map|yaml|yml)$/i;
 const WASM_EXT_RE = /\.wasm$/i;
 const MACOS_GARBAGE_RE = /(?:^|\/)(?:__MACOSX(?:\/|$)|\.DS_Store$|Thumbs\.db$)/i;
+const RESERVED_PATH_SEGMENTS = new Set(["__proto__", "prototype", "constructor"]);
 
 const SHA256_K = new Uint32Array([
   0x428a2f98, 0x71374491, 0xb5c0fbcf, 0xe9b5dba5, 0x3956c25b, 0x59f111f1, 0x923f82a4, 0xab1c5ed5,
@@ -27,19 +32,15 @@ function rotr(value, bits) {
   return (value >>> bits) | (value << (32 - bits));
 }
 
+/**
+ * In-place pure-JS SHA-256: hashes full 64-byte blocks directly from `bytes`
+ * and allocates only a single 128-byte scratch buffer for the final 1-2 padded blocks.
+ */
 function pureJsSha256Hex(bytes) {
   const len = bytes.byteLength;
-  const paddedLen = Math.ceil((len + 9) / 64) * 64;
-  const padded = new Uint8Array(paddedLen);
-  padded.set(bytes, 0);
-  padded[len] = 0x80;
-
-  const view = new DataView(padded.buffer);
-  const totalBits = len * 8;
-  const highBits = Math.floor(totalBits / 0x100000000);
-  const lowBits = totalBits >>> 0;
-  view.setUint32(paddedLen - 8, highBits, false);
-  view.setUint32(paddedLen - 4, lowBits, false);
+  const fullBlocksLen = len - (len % 64);
+  const tailLen = len - fullBlocksLen;
+  const tailTotalLen = tailLen + 9 <= 64 ? 64 : 128;
 
   let h0 = 0x6a09e667;
   let h1 = 0xbb67ae85;
@@ -52,7 +53,7 @@ function pureJsSha256Hex(bytes) {
 
   const w = new Uint32Array(64);
 
-  for (let offset = 0; offset < paddedLen; offset += 64) {
+  const processBlock = (view, offset) => {
     for (let i = 0; i < 16; i++) {
       w[i] = view.getUint32(offset + i * 4, false);
     }
@@ -97,6 +98,30 @@ function pureJsSha256Hex(bytes) {
     h5 = (h5 + f) >>> 0;
     h6 = (h6 + g) >>> 0;
     h7 = (h7 + h) >>> 0;
+  };
+
+  if (fullBlocksLen > 0) {
+    const inputView = new DataView(bytes.buffer, bytes.byteOffset, fullBlocksLen);
+    for (let offset = 0; offset < fullBlocksLen; offset += 64) {
+      processBlock(inputView, offset);
+    }
+  }
+
+  const tail = new Uint8Array(128);
+  if (tailLen > 0) {
+    tail.set(bytes.subarray(fullBlocksLen), 0);
+  }
+  tail[tailLen] = 0x80;
+
+  const tailView = new DataView(tail.buffer);
+  const totalBits = len * 8;
+  const highBits = Math.floor(totalBits / 0x100000000);
+  const lowBits = totalBits >>> 0;
+  tailView.setUint32(tailTotalLen - 8, highBits, false);
+  tailView.setUint32(tailTotalLen - 4, lowBits, false);
+
+  for (let offset = 0; offset < tailTotalLen; offset += 64) {
+    processBlock(tailView, offset);
   }
 
   return [h0, h1, h2, h3, h4, h5, h6, h7]
@@ -106,7 +131,7 @@ function pureJsSha256Hex(bytes) {
 
 /**
  * Computes lowercase SHA-256 hex using Web Crypto when available,
- * falling back to pure-JS SHA-256 on opaque file:// origins.
+ * falling back to in-place pure-JS SHA-256 on opaque file:// origins.
  */
 export async function sha256Hex(bufferOrBytes) {
   const bytes =
@@ -114,7 +139,11 @@ export async function sha256Hex(bufferOrBytes) {
       ? bufferOrBytes
       : new Uint8Array(bufferOrBytes);
 
-  if (globalThis.crypto && globalThis.crypto.subtle && typeof globalThis.crypto.subtle.digest === "function") {
+  if (
+    globalThis.crypto &&
+    globalThis.crypto.subtle &&
+    typeof globalThis.crypto.subtle.digest === "function"
+  ) {
     try {
       const digestBuf = await globalThis.crypto.subtle.digest("SHA-256", bytes);
       const digestBytes = new Uint8Array(digestBuf);
@@ -158,11 +187,246 @@ function hasBinaryNullBytes(uint8Array) {
   return false;
 }
 
-function cleanEntryPath(rawPath) {
-  return String(rawPath || "")
-    .replace(/\\/g, "/")
-    .replace(/^\/+/, "")
-    .replace(/^\.\//, "");
+/**
+ * Normalizes archive/folder entry paths and rejects unsafe traversal (`..`),
+ * NUL bytes (`\0`), or prototype-polluting segments (`__proto__`, `prototype`, `constructor`).
+ */
+function sanitizeEntryPath(rawPath) {
+  if (typeof rawPath !== "string" || rawPath.length === 0 || rawPath.includes("\0")) {
+    return null;
+  }
+
+  const rawSegments = rawPath.replace(/\\/g, "/").split("/");
+  const cleanSegments = [];
+
+  for (let i = 0; i < rawSegments.length; i++) {
+    const seg = rawSegments[i];
+    if (!seg || seg === ".") continue;
+    if (seg === ".." || RESERVED_PATH_SEGMENTS.has(seg)) {
+      return null;
+    }
+    cleanSegments.push(seg);
+  }
+
+  return cleanSegments.length > 0 ? cleanSegments.join("/") : null;
+}
+
+function assertSafeInflationRatio(path, inflatedBytes, compressedBytes) {
+  if (
+    inflatedBytes > RATIO_CHECK_MIN_BYTES &&
+    compressedBytes > 0 &&
+    inflatedBytes / compressedBytes > UNPACK_LIMITS.MAX_INFLATED_RATIO
+  ) {
+    throw new Error(
+      `Suspicious decompression ratio (${Math.round(inflatedBytes / compressedBytes)}x) on "${path}" (possible ZIP bomb).`
+    );
+  }
+}
+
+/**
+ * Lightweight local JSONC comment + trailing-comma stripper for manifest peek
+ * (avoids circular imports with manifestAuditor.js).
+ */
+function stripJsoncCommentsAndTrailingCommas(text) {
+  let out = "";
+  let inString = false;
+  let escapeNext = false;
+  const len = text.length;
+
+  for (let i = 0; i < len; i++) {
+    const ch = text[i];
+    const next = i + 1 < len ? text[i + 1] : "";
+
+    if (inString) {
+      out += ch;
+      if (escapeNext) {
+        escapeNext = false;
+      } else if (ch === "\\") {
+        escapeNext = true;
+      } else if (ch === '"') {
+        inString = false;
+      }
+      continue;
+    }
+
+    if (ch === '"') {
+      inString = true;
+      out += ch;
+      continue;
+    }
+
+    if (ch === "/" && next === "/") {
+      i += 2;
+      while (i < len && text[i] !== "\n" && text[i] !== "\r") i++;
+      if (i < len) out += text[i];
+      continue;
+    }
+
+    if (ch === "/" && next === "*") {
+      i += 2;
+      while (i + 1 < len && !(text[i] === "*" && text[i + 1] === "/")) i++;
+      i += 1;
+      continue;
+    }
+
+    out += ch;
+  }
+
+  // Strip trailing commas before closing object/array braces outside strings
+  let cleaned = "";
+  inString = false;
+  escapeNext = false;
+  const outLen = out.length;
+
+  for (let i = 0; i < outLen; i++) {
+    const ch = out[i];
+    if (inString) {
+      cleaned += ch;
+      if (escapeNext) {
+        escapeNext = false;
+      } else if (ch === "\\") {
+        escapeNext = true;
+      } else if (ch === '"') {
+        inString = false;
+      }
+      continue;
+    }
+
+    if (ch === '"') {
+      inString = true;
+      cleaned += ch;
+      continue;
+    }
+
+    if (ch === ",") {
+      let j = i + 1;
+      while (j < outLen && /\s/.test(out[j])) j++;
+      if (j < outLen && (out[j] === "}" || out[j] === "]")) {
+        continue;
+      }
+    }
+
+    cleaned += ch;
+  }
+
+  return cleaned;
+}
+
+/**
+ * Extracts sanitized `declarative_net_request.rule_resources[].path` entries from raw
+ * `manifest.json` text (tolerating JSONC comments and trailing commas).
+ * Reusable by both `unpackCrx()` and unpacked-folder ingestion in `App.jsx`.
+ */
+export function extractDnrPathsFromManifestText(rawText) {
+  if (typeof rawText !== "string" || rawText.trim().length === 0) {
+    return [];
+  }
+
+  const cleanText = stripBom(rawText);
+  let parsed = null;
+  try {
+    parsed = JSON.parse(cleanText);
+  } catch {
+    try {
+      parsed = JSON.parse(stripJsoncCommentsAndTrailingCommas(cleanText));
+    } catch {
+      return [];
+    }
+  }
+
+  const resources = parsed?.declarative_net_request?.rule_resources;
+  if (!Array.isArray(resources) || resources.length === 0) {
+    return [];
+  }
+
+  const paths = [];
+  const seen = new Set();
+  for (let i = 0; i < resources.length; i++) {
+    const rawPath = resources[i]?.path;
+    if (typeof rawPath !== "string") continue;
+    const sanitized = sanitizeEntryPath(rawPath);
+    if (sanitized && !seen.has(sanitized)) {
+      seen.add(sanitized);
+      paths.push(sanitized);
+    }
+  }
+
+  return paths;
+}
+
+/**
+ * Fast pre-pass peeking only at root `manifest.json` or single-wrapper `<dir>/manifest.json`
+ * (<= 2 MB) so extensionless MV3 DNR ruleset files (e.g., UUID filenames) are inflated as text.
+ */
+function peekDnrForceTextPaths(zipSlice) {
+  const forceTextPaths = new Set();
+  const candidates = [];
+
+  try {
+    const peeked = unzipSync(zipSlice, {
+      filter(entry) {
+        if (typeof entry.name !== "string" || entry.name.endsWith("/")) return false;
+        const clean = sanitizeEntryPath(entry.name);
+        if (!clean) return false;
+
+        const segments = clean.split("/");
+        const isRootManifest = segments.length === 1 && segments[0] === "manifest.json";
+        const isWrappedManifest = segments.length === 2 && segments[1] === "manifest.json";
+        if (!isRootManifest && !isWrappedManifest) return false;
+
+        const origSize = Math.max(0, Number(entry.originalSize) || 0);
+        const compSize = Math.max(0, Number(entry.size) || 0);
+        if (origSize > MAX_MANIFEST_PEEK_BYTES) return false;
+        if (
+          origSize > RATIO_CHECK_MIN_BYTES &&
+          compSize > 0 &&
+          origSize / compSize > UNPACK_LIMITS.MAX_INFLATED_RATIO
+        ) {
+          return false;
+        }
+
+        candidates.push({
+          rawName: entry.name,
+          cleanPath: clean,
+          wrapperPrefix: isWrappedManifest ? `${segments[0]}/` : "",
+          isRoot: isRootManifest,
+        });
+        return true;
+      },
+    });
+
+    if (candidates.length === 0) {
+      return forceTextPaths;
+    }
+
+    // Prefer root manifest.json if present; otherwise use the first single-wrapper manifest
+    candidates.sort((a, b) => (a.isRoot === b.isRoot ? 0 : a.isRoot ? -1 : 1));
+    const chosen = candidates[0];
+    const manifestBytes =
+      Object.hasOwn(peeked, chosen.rawName) && peeked[chosen.rawName] instanceof Uint8Array
+        ? peeked[chosen.rawName]
+        : null;
+
+    if (!manifestBytes || manifestBytes.byteLength > MAX_MANIFEST_PEEK_BYTES) {
+      return forceTextPaths;
+    }
+
+    const decoder = new TextDecoder("utf-8", { fatal: false });
+    const dnrPaths = extractDnrPathsFromManifestText(decoder.decode(manifestBytes));
+
+    for (let i = 0; i < dnrPaths.length; i++) {
+      const p = dnrPaths[i];
+      forceTextPaths.add(p);
+      if (chosen.wrapperPrefix) {
+        const wrapped = sanitizeEntryPath(`${chosen.wrapperPrefix}${p}`);
+        if (wrapped) forceTextPaths.add(wrapped);
+      }
+    }
+  } catch {
+    // Let the main unzipSync pass surface any structural archive errors
+  }
+
+  return forceTextPaths;
 }
 
 /**
@@ -260,8 +524,9 @@ function findZipOffset(buf) {
 }
 
 /**
- * Unpacks a CRX3, CRX2, or ZIP archive with ZIP-bomb guards, wrapper-folder stripping,
- * UTF-8 BOM cleanup, and full binary/WASM asset inventory.
+ * Unpacks a CRX3, CRX2, or ZIP archive with manifest-first DNR peek, selective decompression
+ * (keeping >256 KB binaries and >5 MB text files uninflated), ZIP-bomb ratio & RAM ceilings,
+ * path traversal and prototype-pollution guards, wrapper-folder stripping, and UTF-8 BOM cleanup.
  */
 export async function unpackCrx(arrayBuffer) {
   const bytes = new Uint8Array(arrayBuffer);
@@ -269,38 +534,44 @@ export async function unpackCrx(arrayBuffer) {
   const { offset, format } = findZipOffset(bytes);
   const zipSlice = bytes.subarray(offset);
 
+  // Fast manifest peek so extensionless MV3 DNR rulesets inflate as text up to 5 MB
+  const forceTextPaths = peekDnrForceTextPaths(zipSlice);
+
   const inventoryMap = new Map();
   let entryCount = 0;
   let declaredTotalBytes = 0;
   let plannedInflateBytes = 0;
 
   const unzipped = unzipSync(zipSlice, {
-    filter(file) {
-      if (file.name.endsWith("/")) return false;
+    filter(entry) {
+      if (typeof entry.name !== "string" || entry.name.endsWith("/")) return false;
 
       entryCount += 1;
       if (entryCount > UNPACK_LIMITS.MAX_ENTRIES) {
         throw new Error(`Archive exceeds maximum entry limit (${UNPACK_LIMITS.MAX_ENTRIES}).`);
       }
 
-      const path = cleanEntryPath(file.name);
+      const path = sanitizeEntryPath(entry.name);
       if (!path) return false;
 
-      const origSize = Number(file.originalSize) || 0;
-      const compSize = Number(file.size) || 0;
-      declaredTotalBytes += origSize;
+      const origSize = Math.max(0, Number(entry.originalSize) || 0);
+      const compSize = Math.max(0, Number(entry.size) || 0);
 
-      if (declaredTotalBytes > UNPACK_LIMITS.MAX_TOTAL_UNZIPPED) {
-        throw new Error("Archive exceeds 80 MB total decompression safety limit (possible ZIP bomb).");
+      declaredTotalBytes += origSize;
+      if (declaredTotalBytes > UNPACK_LIMITS.MAX_DECLARED_ARCHIVE_BYTES) {
+        throw new Error(
+          "Archive exceeds 1 GB declared total archive ceiling (possible ZIP bomb)."
+        );
       }
 
       const isWasm = WASM_EXT_RE.test(path);
-      const isTextCandidate = !isWasm && TEXT_EXT_RE.test(path);
+      const isForcedText = forceTextPaths.has(path);
+      const isTextCandidate = isForcedText || (!isWasm && TEXT_EXT_RE.test(path));
 
       if (isTextCandidate) {
         if (origSize > UNPACK_LIMITS.MAX_SINGLE_TEXT_BYTES) {
           inventoryMap.set(path, {
-            rawName: file.name,
+            rawName: entry.name,
             path,
             isBinary: false,
             isWasm: false,
@@ -311,12 +582,18 @@ export async function unpackCrx(arrayBuffer) {
           });
           return false;
         }
-        plannedInflateBytes += origSize;
-        if (plannedInflateBytes > UNPACK_LIMITS.MAX_TOTAL_UNZIPPED) {
-          throw new Error("Archive exceeds safety decompression limit (possible ZIP bomb).");
+
+        assertSafeInflationRatio(path, origSize, compSize);
+
+        if (plannedInflateBytes + origSize > UNPACK_LIMITS.MAX_INFLATED_BYTES) {
+          throw new Error(
+            "Archive exceeds 300 MB inflated RAM safety limit (possible ZIP bomb)."
+          );
         }
+        plannedInflateBytes += origSize;
+
         inventoryMap.set(path, {
-          rawName: file.name,
+          rawName: entry.name,
           path,
           isBinary: false,
           isWasm: false,
@@ -328,33 +605,90 @@ export async function unpackCrx(arrayBuffer) {
         return true;
       }
 
-      const canInflateForMagic =
-        origSize <= UNPACK_LIMITS.MAX_SINGLE_BINARY_MAGIC_BYTES &&
-        plannedInflateBytes + origSize <= UNPACK_LIMITS.MAX_TOTAL_UNZIPPED;
+      const basename = path.slice(path.lastIndexOf("/") + 1);
+      const isExtensionless = !basename.includes(".");
 
-      if (canInflateForMagic) {
+      // Small extensionless files (<= 256 KB) inflate provisionally as text so NUL-byte sniffing classifies them
+      if (isExtensionless) {
+        if (
+          origSize > UNPACK_LIMITS.MAX_BINARY_MAGIC_BYTES ||
+          plannedInflateBytes + origSize > UNPACK_LIMITS.MAX_INFLATED_BYTES
+        ) {
+          inventoryMap.set(path, {
+            rawName: entry.name,
+            path,
+            isBinary: true,
+            isWasm: false,
+            bytes: origSize,
+            compressedBytes: compSize,
+            skippedReason: "binary_magic_skipped_size",
+            willInflate: false,
+          });
+          return false;
+        }
+
+        assertSafeInflationRatio(path, origSize, compSize);
         plannedInflateBytes += origSize;
+
+        inventoryMap.set(path, {
+          rawName: entry.name,
+          path,
+          isBinary: false,
+          isWasm: false,
+          bytes: origSize,
+          compressedBytes: compSize,
+          skippedReason: null,
+          willInflate: true,
+        });
+        return true;
       }
 
+      // Binary / non-text entry: skip inflation when > 256 KB or when RAM cap would be exceeded
+      if (
+        origSize > UNPACK_LIMITS.MAX_BINARY_MAGIC_BYTES ||
+        plannedInflateBytes + origSize > UNPACK_LIMITS.MAX_INFLATED_BYTES
+      ) {
+        inventoryMap.set(path, {
+          rawName: entry.name,
+          path,
+          isBinary: true,
+          isWasm,
+          bytes: origSize,
+          compressedBytes: compSize,
+          skippedReason: "binary_magic_skipped_size",
+          willInflate: false,
+        });
+        return false;
+      }
+
+      assertSafeInflationRatio(path, origSize, compSize);
+      plannedInflateBytes += origSize;
+
       inventoryMap.set(path, {
-        rawName: file.name,
+        rawName: entry.name,
         path,
         isBinary: true,
         isWasm,
         bytes: origSize,
         compressedBytes: compSize,
-        skippedReason: canInflateForMagic ? null : "binary_magic_skipped_size",
-        willInflate: canInflateForMagic,
+        skippedReason: null,
+        willInflate: true,
       });
-      return canInflateForMagic;
+      return true;
     },
   });
 
+  // Verify actual post-inflation byte total against forged central-directory sizes
   let actualTotalInflated = 0;
-  for (const data of Object.values(unzipped)) {
+  for (const rawKey of Object.keys(unzipped)) {
+    if (!Object.hasOwn(unzipped, rawKey)) continue;
+    const data = unzipped[rawKey];
+    if (!(data instanceof Uint8Array)) continue;
     actualTotalInflated += data.byteLength;
-    if (actualTotalInflated > UNPACK_LIMITS.MAX_TOTAL_UNZIPPED) {
-      throw new Error("Decompressed archive payload exceeded 80 MB safety limit (possible ZIP bomb).");
+    if (actualTotalInflated > UNPACK_LIMITS.MAX_INFLATED_BYTES) {
+      throw new Error(
+        "Decompressed archive payload exceeded 300 MB RAM safety limit (possible ZIP bomb)."
+      );
     }
   }
 
@@ -362,7 +696,15 @@ export async function unpackCrx(arrayBuffer) {
   const rawEntries = [];
 
   for (const meta of inventoryMap.values()) {
-    const rawData = unzipped[meta.rawName] || null;
+    const rawData =
+      Object.hasOwn(unzipped, meta.rawName) && unzipped[meta.rawName] instanceof Uint8Array
+        ? unzipped[meta.rawName]
+        : null;
+
+    if (rawData) {
+      assertSafeInflationRatio(meta.path, rawData.byteLength, meta.compressedBytes);
+    }
+
     const actualBytes = rawData ? rawData.byteLength : meta.bytes;
     const detectedBinary =
       meta.isBinary || (rawData !== null && hasBinaryNullBytes(rawData));
@@ -379,6 +721,20 @@ export async function unpackCrx(arrayBuffer) {
         magicHex,
         content: null,
         skippedReason: meta.skippedReason,
+      });
+    } else if (
+      meta.skippedReason === "exceeds_single_text_limit" ||
+      actualBytes > UNPACK_LIMITS.MAX_SINGLE_TEXT_BYTES
+    ) {
+      rawEntries.push({
+        path: meta.path,
+        isBinary: false,
+        isWasm: false,
+        bytes: actualBytes,
+        compressedBytes: meta.compressedBytes,
+        magicHex: "",
+        content: null,
+        skippedReason: "exceeds_single_text_limit",
       });
     } else {
       const decoded = rawData ? stripBom(decoder.decode(rawData)) : "";
@@ -423,15 +779,16 @@ export async function prepareFolderEntries(rawFolderEntries) {
   const decoder = new TextDecoder("utf-8", { fatal: false });
   const rawEntries = [];
   let totalBytes = 0;
+  let totalLoadedBytes = 0;
 
   for (const item of rawFolderEntries) {
-    const path = cleanEntryPath(item.path);
+    const path = sanitizeEntryPath(item?.path);
     if (!path) continue;
 
-    const declaredBytes = Number(item.bytes) || 0;
+    const declaredBytes = Math.max(0, Number(item.bytes) || 0);
     totalBytes += declaredBytes;
-    if (totalBytes > UNPACK_LIMITS.MAX_TOTAL_UNZIPPED) {
-      throw new Error("Folder exceeds 80 MB total safety limit.");
+    if (totalBytes > UNPACK_LIMITS.MAX_DECLARED_ARCHIVE_BYTES) {
+      throw new Error("Folder exceeds 1 GB total archive safety limit.");
     }
 
     const bufBytes =
@@ -440,6 +797,15 @@ export async function prepareFolderEntries(rawFolderEntries) {
         : item.buffer instanceof Uint8Array
           ? item.buffer
           : null;
+
+    if (bufBytes) {
+      totalLoadedBytes += bufBytes.byteLength;
+    } else if (typeof item.content === "string") {
+      totalLoadedBytes += item.content.length;
+    }
+    if (totalLoadedBytes > UNPACK_LIMITS.MAX_INFLATED_BYTES) {
+      throw new Error("Folder text payload exceeds 300 MB RAM safety limit.");
+    }
 
     const isWasmExt = WASM_EXT_RE.test(path);
     const hasNulls = !item.isBinary && bufBytes !== null && hasBinaryNullBytes(bufBytes);
@@ -467,7 +833,7 @@ export async function prepareFolderEntries(rawFolderEntries) {
     } else {
       let content = "";
       if (item.skippedReason === "exceeds_single_text_limit") {
-        content = "";
+        content = null;
       } else if (typeof item.content === "string") {
         content = stripBom(item.content);
       } else if (bufBytes) {
@@ -478,8 +844,9 @@ export async function prepareFolderEntries(rawFolderEntries) {
         path,
         isBinary: false,
         isWasm: false,
-        bytes: declaredBytes || (bufBytes ? bufBytes.byteLength : content.length),
-        compressedBytes: declaredBytes || (bufBytes ? bufBytes.byteLength : content.length),
+        bytes: declaredBytes || (bufBytes ? bufBytes.byteLength : (content ?? "").length),
+        compressedBytes:
+          declaredBytes || (bufBytes ? bufBytes.byteLength : (content ?? "").length),
         magicHex: "",
         content,
         skippedReason: item.skippedReason ?? null,

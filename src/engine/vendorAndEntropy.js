@@ -10,7 +10,7 @@ const LOCK_FILES = new Set([
 
 const META_DIR_RE = /(?:^|\/)_metadata\//i;
 
-const LOCALE_DIR_RE = /(?:^|\/)(?:_?locales?|i18n|translations?)\//i;
+const LOCALE_DIR_RE = /(?:^|\/)(?:_?locales?|localization|i18n|translations?)\//i;
 const LOCALE_JSON_RE = /(?:^|\/)(?:locales?|translations?|i18n)\.json$/i;
 const HASHED_LOCALE_CHUNK_RE =
   /(?:^|\/)(?:ar|bg|ca|cs|da|de|el|en|es|et|fa|fi|fr|he|hi|hr|hu|id|it|ja|ko|lt|lv|ms|nb|nl|no|pl|pt|ro|ru|sk|sl|sr|sv|th|tr|uk|vi|zh)(?:[-_][a-z]{2})?-[A-Za-z0-9_-]{6,}\.m?js$/i;
@@ -21,6 +21,9 @@ const VENDOR_DIR_RE =
 
 const VENDOR_FILE_RE =
   /(?:^|\/)(?:jquery(?:[-_.][a-z0-9.]+)?|knockout(?:[-_.][a-z0-9.]+)?|require(?:\.min|-text|-json|-css)?|lodash|underscore|moment|dayjs|axios|react(?:-dom)?|vue|angular|bootstrap|perfect-scrollbar|i18next(?:ko)?|rsvp|crypto-js|popper|dexie|pako|jszip|gsap|mermaid|katex|elk|cytoscape|dagre|graphlib|cose-bilkent|rough\.esm|highlight\.js|prism|monaco|pdf\.worker|lottie|three|chart\.js|echarts|codemirror|chunk-[A-Z0-9]{8}-|[a-z0-9_-]*diagram-[A-Z0-9]{6,}-[A-Za-z0-9_-]{6,}|.*-definition-[A-Z0-9]{6,}-[A-Za-z0-9_-]{6,}|(?:abnf|ebnf|railroad|cynefin|treemap|treeView|wardley|swimlanes|gitGraph|sankey|venn|gantt|quadrant|radar|packet|pie|xychart|kanban|mindmap|timeline|ishikawa|usecase|requirement|eventmodeling|architecture|info|sizeCapture)-[A-Z0-9]{6,}-[A-Za-z0-9_-]{6,})\.m?js$/i;
+
+const HASHED_VENDOR_FILE_RE =
+  /(?:^|\/)(?:pdf\.worker|(?:(?:vue\d?|react)[-_.]?)?lottie|monaco|tesseract)(?:[-_.][A-Za-z0-9._-]+)*\.(?:m?js|cjs)$/i;
 
 const REPEATED_CHUNK_RE = /(?:^|\/)(format|source)-[A-Za-z0-9_-]{6,}\.m?js$/i;
 
@@ -105,7 +108,7 @@ export function isVendorDirPath(path) {
 
 export function isVendorFilePath(path) {
   if (!path) return false;
-  return VENDOR_FILE_RE.test(path);
+  return VENDOR_FILE_RE.test(path) || HASHED_VENDOR_FILE_RE.test(path);
 }
 
 /**
@@ -360,6 +363,10 @@ export function assignPriorityGroup(file, dnrRuleSet) {
   }
 
   if (file.isBinary) {
+    return "noise_assets";
+  }
+
+  if (/\.svg$/i.test(path)) {
     return "noise_assets";
   }
 

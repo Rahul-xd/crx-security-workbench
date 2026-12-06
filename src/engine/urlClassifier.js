@@ -22,6 +22,7 @@ const XML_NAMESPACE_HOSTS = [
   "schemas.microsoft.com",
   "schemas.xmlsoap.org",
   "ns.adobe.com",
+  "xfa.org",
   "opengis.net",
   "xml.org",
   "oasis-open.org",

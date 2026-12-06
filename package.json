@@ -28,7 +28,7 @@
     "acorn-walk": "^8.3.4",
     "astring": "^1.9.0",
     "codemirror": "^6.0.2",
-    "fflate": "^0.8.2",
+    "fflate": "^0.8.3",
     "lucide-react": "^1.88.0",
     "react": "^19.3.1",
     "react-dom": "^19.3.1",
@@ -40,6 +40,7 @@
     "tailwindcss": "^4.3.5",
     "vite": "^8.4.0",
     "vite-plugin-pwa": "^2.0.0",
-    "vite-plugin-singlefile": "^2.3.4"
+    "vite-plugin-singlefile": "^2.3.4",
+    "vitest": "^5.1.2"
   }
 }

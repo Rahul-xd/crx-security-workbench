@@ -105,6 +105,7 @@ const URL_CATEGORY_FILTERS = [
 ];
 
 const INITIAL_HITS_WHEN_MANY_FILES = 4;
+const PAGE_SIZE = 100;
 
 async function copyTextSafe(text) {
   if (navigator.clipboard && typeof navigator.clipboard.writeText === "function") {
@@ -258,6 +259,7 @@ export default function TriagePanel() {
   const [urlCategoryFilter, setUrlCategoryFilter] = useState("all");
   const [copiedUrlKey, setCopiedUrlKey] = useState(null);
   const [entrypointsOpen, setEntrypointsOpen] = useState(false);
+  const [visibleLimit, setVisibleLimit] = useState(PAGE_SIZE);
 
   // Watchlist / Whitelist Manager drawer state
   const [listsDrawerOpen, setListsDrawerOpen] = useState(false);
@@ -283,6 +285,7 @@ export default function TriagePanel() {
   const dnrSummary = meta?.dnrSummary ?? null;
   const manifestEntrypoints = meta?.manifestEntrypoints ?? [];
   const permissionUsage = meta?.permissionUsage ?? {};
+  const omittedWildcardFlows = report?.stats?.omittedWildcardFlows ?? 0;
 
   useEffect(() => {
     return () => {
@@ -297,6 +300,26 @@ export default function TriagePanel() {
     setCollapsedSearchFiles(new Set());
     setExpandedHitFiles(new Set());
   }, [globalSearchResults]);
+
+  // Reset 100-card pagination when report, tab, or any filter changes
+  useEffect(() => {
+    setVisibleLimit(PAGE_SIZE);
+  }, [
+    report,
+    rightTab,
+    riskFilter,
+    flowsThisFileOnly,
+    findingSevFilter,
+    urlFilter,
+    urlCategoryFilter,
+    hideSafeUrls,
+  ]);
+
+  useEffect(() => {
+    if (flowsThisFileOnly) {
+      setVisibleLimit(PAGE_SIZE);
+    }
+  }, [activePath, flowsThisFileOnly]);
 
   // Listen for Ctrl+Shift+F focus request and Esc close-overlay event
   useEffect(() => {
@@ -405,6 +428,26 @@ export default function TriagePanel() {
       return true;
     });
   }, [classifiedAllUrls, urlCategoryFilter, hideSafeUrls, urlFilter]);
+
+  const paginatedFlows = useMemo(
+    () => filteredFlows.slice(0, visibleLimit),
+    [filteredFlows, visibleLimit]
+  );
+
+  const paginatedFindings = useMemo(
+    () => filteredFindings.slice(0, visibleLimit),
+    [filteredFindings, visibleLimit]
+  );
+
+  const paginatedUrls = useMemo(
+    () => visibleClassifiedUrls.slice(0, visibleLimit),
+    [visibleClassifiedUrls, visibleLimit]
+  );
+
+  const urlCardIndexes = useMemo(
+    () => new Map(visibleClassifiedUrls.map((item, index) => [item, index])),
+    [visibleClassifiedUrls]
+  );
 
   const entrypointStats = useMemo(() => {
     let missing = 0;
@@ -895,49 +938,77 @@ export default function TriagePanel() {
                     : `No flows with risk "${riskFilter}".`}
               </div>
             ) : (
-              filteredFlows.map((flow) => (
-                <article
-                  key={flow.id}
-                  className={`mb-2.5 rounded-md border border-slate-800 border-l-4 bg-slate-900 p-2.5 ${
-                    RISK_CARD_BORDER[flow.risk] || "border-l-slate-500"
-                  }`}
-                >
-                  <div className="mb-1 flex flex-wrap items-center gap-1.5">
-                    <span
-                      className={`rounded px-1.5 py-0.5 font-mono text-[10px] font-extrabold ${
-                        RISK_PILL[flow.risk] || RISK_PILL.INFO
-                      }`}
-                    >
-                      {flow.risk}
-                    </span>
-                    <span className="font-mono text-[11px] font-semibold text-slate-100">
-                      {flow.channel}
-                    </span>
-                    <span className="rounded bg-slate-800 px-1.5 py-0.5 font-mono text-[10px] text-sky-300">
-                      key=&ldquo;{flow.key}&rdquo;
-                    </span>
-                  </div>
-
-                  <p className="text-xs leading-snug text-slate-300">{flow.reason}</p>
-
-                  <HopButton
-                    roleLabel="FROM"
-                    endpoint={flow.sender}
-                    onJump={jumpToLocation}
-                  />
-                  <HopButton
-                    roleLabel="TO"
-                    endpoint={flow.receiver}
-                    onJump={jumpToLocation}
-                  />
-
-                  {(flow.receiver.nearbySinks?.length ?? 0) > 0 && (
-                    <div className="mt-2 font-mono text-[10px] text-orange-300">
-                      Nearby Sinks: {flow.receiver.nearbySinks.join(", ")}
+              <>
+                {paginatedFlows.map((flow) => (
+                  <article
+                    key={flow.id}
+                    className={`mb-2.5 rounded-md border border-slate-800 border-l-4 bg-slate-900 p-2.5 ${
+                      RISK_CARD_BORDER[flow.risk] || "border-l-slate-500"
+                    }`}
+                  >
+                    <div className="mb-1 flex flex-wrap items-center gap-1.5">
+                      <span
+                        className={`rounded px-1.5 py-0.5 font-mono text-[10px] font-extrabold ${
+                          RISK_PILL[flow.risk] || RISK_PILL.INFO
+                        }`}
+                      >
+                        {flow.risk}
+                      </span>
+                      <span className="font-mono text-[11px] font-semibold text-slate-100">
+                        {flow.channel}
+                      </span>
+                      <span className="rounded bg-slate-800 px-1.5 py-0.5 font-mono text-[10px] text-sky-300">
+                        key=&ldquo;{flow.key}&rdquo;
+                      </span>
+                      {(flow.occurrences ?? 1) > 1 && (
+                        <span
+                          title={`Deduplicated across ${flow.occurrences} call sites between these files`}
+                          className="rounded border border-slate-700 bg-slate-800/90 px-1.5 py-0.5 font-mono text-[10px] font-semibold text-slate-300"
+                        >
+                          &times;{flow.occurrences}
+                        </span>
+                      )}
                     </div>
-                  )}
-                </article>
-              ))
+
+                    <p className="text-xs leading-snug text-slate-300">{flow.reason}</p>
+
+                    <HopButton
+                      roleLabel="FROM"
+                      endpoint={flow.sender}
+                      onJump={jumpToLocation}
+                    />
+                    <HopButton
+                      roleLabel="TO"
+                      endpoint={flow.receiver}
+                      onJump={jumpToLocation}
+                    />
+
+                    {(flow.receiver.nearbySinks?.length ?? 0) > 0 && (
+                      <div className="mt-2 font-mono text-[10px] text-orange-300">
+                        Nearby Sinks: {flow.receiver.nearbySinks.join(", ")}
+                      </div>
+                    )}
+                  </article>
+                ))}
+
+                {filteredFlows.length > visibleLimit && (
+                  <button
+                    type="button"
+                    onClick={() => setVisibleLimit((prev) => prev + PAGE_SIZE)}
+                    className="mt-1 mb-2 w-full rounded-md border border-slate-700 bg-slate-800/90 px-3 py-1.5 font-mono text-[11px] font-semibold text-sky-300 transition hover:border-sky-500 hover:bg-slate-800 hover:text-sky-200"
+                  >
+                    Show {Math.min(PAGE_SIZE, filteredFlows.length - visibleLimit)} more (
+                    {filteredFlows.length - visibleLimit} remaining)
+                  </button>
+                )}
+              </>
+            )}
+
+            {omittedWildcardFlows > 0 && (
+              <div className="mt-2 rounded-md border border-slate-800 bg-slate-950/60 px-2.5 py-1.5 font-mono text-[10px] leading-snug text-slate-400">
+                Capped wildcard INFO flows at 60 ({omittedWildcardFlows} additional wildcard INFO
+                edges omitted; all CRITICAL/HIGH/MEDIUM and keyed flows are shown).
+              </div>
             )}
           </div>
         )}
@@ -970,46 +1041,59 @@ export default function TriagePanel() {
                   : `No findings with severity "${findingSevFilter}".`}
               </div>
             ) : (
-              filteredFindings.map((item) => (
-                <article
-                  key={item.id}
-                  className={`mb-2.5 rounded-md border border-slate-800 border-l-4 bg-slate-900 p-2.5 ${
-                    RISK_CARD_BORDER[item.severity] || "border-l-slate-500"
-                  }`}
-                >
-                  <div className="mb-1 flex flex-wrap items-center gap-1.5">
-                    <span
-                      className={`rounded px-1.5 py-0.5 font-mono text-[10px] font-extrabold ${
-                        RISK_PILL[item.severity] || RISK_PILL.LOW
-                      }`}
+              <>
+                {paginatedFindings.map((item) => (
+                  <article
+                    key={item.id}
+                    className={`mb-2.5 rounded-md border border-slate-800 border-l-4 bg-slate-900 p-2.5 ${
+                      RISK_CARD_BORDER[item.severity] || "border-l-slate-500"
+                    }`}
+                  >
+                    <div className="mb-1 flex flex-wrap items-center gap-1.5">
+                      <span
+                        className={`rounded px-1.5 py-0.5 font-mono text-[10px] font-extrabold ${
+                          RISK_PILL[item.severity] || RISK_PILL.LOW
+                        }`}
+                      >
+                        {item.severity}
+                      </span>
+                      <span className="font-mono text-[11px] font-semibold break-all text-slate-100">
+                        {item.ruleId}
+                      </span>
+                    </div>
+
+                    <p className="mb-2 text-xs leading-snug text-slate-300">{item.message}</p>
+
+                    <button
+                      type="button"
+                      onClick={() => jumpToLocation(item.file, item.line)}
+                      className="flex w-full items-center gap-2 rounded border border-slate-700/80 bg-slate-950/90 px-2 py-1.5 text-left font-mono text-[11px] text-slate-200 transition hover:border-sky-500 hover:bg-sky-950/50"
                     >
-                      {item.severity}
-                    </span>
-                    <span className="font-mono text-[11px] font-semibold break-all text-slate-100">
-                      {item.ruleId}
-                    </span>
-                  </div>
+                      <span className="min-w-0 flex-1 truncate">
+                        {item.file}:{item.line}
+                      </span>
+                      <span
+                        className={`shrink-0 rounded px-1.5 py-0.5 text-[9px] font-bold ${
+                          CTX_PILL[item.context] || CTX_PILL.UNKNOWN
+                        }`}
+                      >
+                        {item.context}
+                      </span>
+                    </button>
+                  </article>
+                ))}
 
-                  <p className="mb-2 text-xs leading-snug text-slate-300">{item.message}</p>
-
+                {filteredFindings.length > visibleLimit && (
                   <button
                     type="button"
-                    onClick={() => jumpToLocation(item.file, item.line)}
-                    className="flex w-full items-center gap-2 rounded border border-slate-700/80 bg-slate-950/90 px-2 py-1.5 text-left font-mono text-[11px] text-slate-200 transition hover:border-sky-500 hover:bg-sky-950/50"
+                    onClick={() => setVisibleLimit((prev) => prev + PAGE_SIZE)}
+                    className="mt-1 mb-2 w-full rounded-md border border-slate-700 bg-slate-800/90 px-3 py-1.5 font-mono text-[11px] font-semibold text-sky-300 transition hover:border-sky-500 hover:bg-slate-800 hover:text-sky-200"
                   >
-                    <span className="min-w-0 flex-1 truncate">
-                      {item.file}:{item.line}
-                    </span>
-                    <span
-                      className={`shrink-0 rounded px-1.5 py-0.5 text-[9px] font-bold ${
-                        CTX_PILL[item.context] || CTX_PILL.UNKNOWN
-                      }`}
-                    >
-                      {item.context}
-                    </span>
+                    Show {Math.min(PAGE_SIZE, filteredFindings.length - visibleLimit)} more (
+                    {filteredFindings.length - visibleLimit} remaining)
                   </button>
-                </article>
-              ))
+                )}
+              </>
             )}
           </div>
         )}
@@ -1286,10 +1370,13 @@ export default function TriagePanel() {
                     : "No URLs match the current filter."}
               </div>
             ) : (
-              visibleClassifiedUrls.map((item, idx) => {
+              <>
+                {paginatedUrls.map((item, idx) => {
                 const cls = item.classification;
                 const isThreat = cls.category === "threat";
-                const cardKey = `${item.source}:${item.file}:${item.line}:${idx}`;
+                const cardKey = `${item.source}:${item.file}:${item.line}:${
+                  urlCardIndexes.get(item) ?? idx
+                }`;
                 const isCopied = copiedUrlKey === cardKey;
                 const targetRule = cls.hostname || item.url;
                 const matchedRule = extractMatchedRuleFromReason(cls.reason, targetRule);
@@ -1426,7 +1513,19 @@ export default function TriagePanel() {
                     </div>
                   </article>
                 );
-              })
+                })}
+
+                {visibleClassifiedUrls.length > visibleLimit && (
+                  <button
+                    type="button"
+                    onClick={() => setVisibleLimit((prev) => prev + PAGE_SIZE)}
+                    className="mt-1 mb-2 w-full rounded-md border border-slate-700 bg-slate-800/90 px-3 py-1.5 font-mono text-[11px] font-semibold text-sky-300 transition hover:border-sky-500 hover:bg-slate-800 hover:text-sky-200"
+                  >
+                    Show {Math.min(PAGE_SIZE, visibleClassifiedUrls.length - visibleLimit)} more (
+                    {visibleClassifiedUrls.length - visibleLimit} remaining)
+                  </button>
+                )}
+              </>
             )}
           </div>
         )}

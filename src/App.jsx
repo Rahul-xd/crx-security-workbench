@@ -2,7 +2,11 @@ import { useCallback, useEffect, useRef, useState } from "react";
 import { Upload, FolderOpen, Shield, X, RefreshCw } from "lucide-react";
 import { useWorkbenchStore, PANE_WIDTH_LIMITS } from "./store/useWorkbenchStore.js";
 import { terminateAnalysisWorker } from "./worker/workerClient.js";
-import { UNPACK_LIMITS, isTextExtension } from "./engine/crxUnpacker.js";
+import {
+  UNPACK_LIMITS,
+  isTextExtension,
+  extractDnrPathsFromManifestText,
+} from "./engine/crxUnpacker.js";
 import TopBar from "./components/TopBar.jsx";
 import PackageExplorer from "./components/PackageExplorer.jsx";
 import CodeViewer from "./components/CodeViewer.jsx";
@@ -13,6 +17,7 @@ const SKIP_TRAVERSAL_PATH_RE = /(?:^|\/)(?:\.git|node_modules)\//i;
 const ARCHIVE_EXT_RE = /\.(crx|zip)$/i;
 const WASM_EXT_RE = /\.wasm$/i;
 const MIN_CENTER_PANE_WIDTH = 320;
+const MAX_MANIFEST_PEEK_BYTES = 2 * 1024 * 1024;
 
 function bytesToMagicHex(arrayBuffer) {
   const bytes = new Uint8Array(arrayBuffer);
@@ -55,7 +60,61 @@ function fileEntryToFile(fileEntry) {
   });
 }
 
-async function buildFolderDescriptor(relPath, file, counters) {
+function normalizeRelPath(rawPath) {
+  return String(rawPath || "")
+    .replace(/\\/g, "/")
+    .replace(/^\/+/, "")
+    .replace(/^\.\//, "");
+}
+
+async function buildForceTextPathsFromFolderFiles(collectedFiles) {
+  const forceTextPaths = new Set();
+  const candidates = [];
+
+  for (let i = 0; i < collectedFiles.length; i++) {
+    const item = collectedFiles[i];
+    const clean = normalizeRelPath(item.relPath);
+    if (!clean) continue;
+
+    const segments = clean.split("/");
+    const isRootManifest = segments.length === 1 && segments[0] === "manifest.json";
+    const isWrappedManifest = segments.length === 2 && segments[1] === "manifest.json";
+    if (!isRootManifest && !isWrappedManifest) continue;
+
+    const size = Number(item.file.size) || 0;
+    if (size > MAX_MANIFEST_PEEK_BYTES) continue;
+
+    candidates.push({
+      file: item.file,
+      wrapperPrefix: isWrappedManifest ? `${segments[0]}/` : "",
+      isRoot: isRootManifest,
+    });
+  }
+
+  if (candidates.length === 0) return forceTextPaths;
+
+  candidates.sort((a, b) => (a.isRoot === b.isRoot ? 0 : a.isRoot ? -1 : 1));
+  const chosen = candidates[0];
+
+  try {
+    const rawText = await chosen.file.text();
+    const dnrPaths = extractDnrPathsFromManifestText(rawText);
+    for (let i = 0; i < dnrPaths.length; i++) {
+      const p = normalizeRelPath(dnrPaths[i]);
+      if (!p) continue;
+      forceTextPaths.add(p);
+      if (chosen.wrapperPrefix) {
+        forceTextPaths.add(normalizeRelPath(`${chosen.wrapperPrefix}${p}`));
+      }
+    }
+  } catch {
+    // Fall back to default extension-based detection if manifest cannot be read
+  }
+
+  return forceTextPaths;
+}
+
+async function buildFolderDescriptor(relPath, file, counters, forceTextPaths) {
   counters.entryCount += 1;
   if (counters.entryCount > UNPACK_LIMITS.MAX_ENTRIES) {
     throw new Error(`Folder exceeds maximum entry limit (${UNPACK_LIMITS.MAX_ENTRIES}).`);
@@ -63,14 +122,66 @@ async function buildFolderDescriptor(relPath, file, counters) {
 
   const size = Number(file.size) || 0;
   counters.totalBytes += size;
-  if (counters.totalBytes > UNPACK_LIMITS.MAX_TOTAL_UNZIPPED) {
-    throw new Error("Folder exceeds 80 MB total safety limit.");
+  if (counters.totalBytes > UNPACK_LIMITS.MAX_DECLARED_ARCHIVE_BYTES) {
+    throw new Error("Folder exceeds 1 GB total archive safety limit.");
   }
 
-  const isWasm = WASM_EXT_RE.test(relPath);
-  const isText = isTextExtension(relPath);
+  const cleanRel = normalizeRelPath(relPath);
+  const isWasm = WASM_EXT_RE.test(cleanRel);
+  const isForcedText = forceTextPaths.has(cleanRel);
+  const isText = isForcedText || (!isWasm && isTextExtension(cleanRel));
 
-  if (!isText || isWasm) {
+  if (isText) {
+    if (size > UNPACK_LIMITS.MAX_SINGLE_TEXT_BYTES) {
+      return {
+        path: relPath,
+        bytes: size,
+        isBinary: false,
+        isWasm: false,
+        magicHex: "",
+        buffer: null,
+        skippedReason: "exceeds_single_text_limit",
+      };
+    }
+
+    if (counters.loadedBytes + size > UNPACK_LIMITS.MAX_INFLATED_BYTES) {
+      throw new Error("Folder text payload exceeds 300 MB RAM safety limit.");
+    }
+    counters.loadedBytes += size;
+
+    const buffer = await file.arrayBuffer();
+    return {
+      path: relPath,
+      bytes: size,
+      isBinary: false,
+      isWasm: false,
+      magicHex: "",
+      buffer,
+      skippedReason: null,
+    };
+  }
+
+  const basename = cleanRel.slice(cleanRel.lastIndexOf("/") + 1);
+  const isExtensionless = !basename.includes(".");
+
+  if (isExtensionless) {
+    if (
+      size <= UNPACK_LIMITS.MAX_BINARY_MAGIC_BYTES &&
+      counters.loadedBytes + size <= UNPACK_LIMITS.MAX_INFLATED_BYTES
+    ) {
+      counters.loadedBytes += size;
+      const buffer = await file.arrayBuffer();
+      return {
+        path: relPath,
+        bytes: size,
+        isBinary: false,
+        isWasm: false,
+        magicHex: "",
+        buffer,
+        skippedReason: null,
+      };
+    }
+
     let magicHex = "";
     if (size > 0) {
       const sliceBuf = await file.slice(0, 16).arrayBuffer();
@@ -80,40 +191,45 @@ async function buildFolderDescriptor(relPath, file, counters) {
       path: relPath,
       bytes: size,
       isBinary: true,
-      isWasm: isWasm || magicHex.startsWith("00 61 73 6D"),
+      isWasm: magicHex.startsWith("00 61 73 6D"),
       magicHex,
       buffer: null,
-      skippedReason: null,
+      skippedReason: "binary_magic_skipped_size",
     };
   }
 
-  if (size > UNPACK_LIMITS.MAX_SINGLE_TEXT_BYTES) {
-    return {
-      path: relPath,
-      bytes: size,
-      isBinary: false,
-      isWasm: false,
-      magicHex: "",
-      buffer: null,
-      skippedReason: "exceeds_single_text_limit",
-    };
+  let magicHex = "";
+  if (size > 0) {
+    const sliceBuf = await file.slice(0, 16).arrayBuffer();
+    magicHex = bytesToMagicHex(sliceBuf);
   }
-
-  const buffer = await file.arrayBuffer();
   return {
     path: relPath,
     bytes: size,
-    isBinary: false,
-    isWasm: false,
-    magicHex: "",
-    buffer,
+    isBinary: true,
+    isWasm: isWasm || magicHex.startsWith("00 61 73 6D"),
+    magicHex,
+    buffer: null,
     skippedReason: null,
   };
 }
 
-async function collectFromFileSystemEntries(rootEntries) {
+async function buildFolderDescriptors(collectedFiles) {
+  const forceTextPaths = await buildForceTextPathsFromFolderFiles(collectedFiles);
   const descriptors = [];
-  const counters = { entryCount: 0, totalBytes: 0 };
+  const counters = { entryCount: 0, totalBytes: 0, loadedBytes: 0 };
+
+  for (let i = 0; i < collectedFiles.length; i++) {
+    const { relPath, file } = collectedFiles[i];
+    const descriptor = await buildFolderDescriptor(relPath, file, counters, forceTextPaths);
+    descriptors.push(descriptor);
+  }
+
+  return descriptors;
+}
+
+async function collectFromFileSystemEntries(rootEntries) {
+  const collectedFiles = [];
 
   const walkEntry = async (entry, prefix) => {
     if (!entry) return;
@@ -130,9 +246,11 @@ async function collectFromFileSystemEntries(rootEntries) {
     if (entry.isFile) {
       const relPath = prefix ? `${prefix}/${entry.name}` : entry.name;
       if (SKIP_TRAVERSAL_PATH_RE.test(relPath)) return;
+      if (collectedFiles.length >= UNPACK_LIMITS.MAX_ENTRIES) {
+        throw new Error(`Folder exceeds maximum entry limit (${UNPACK_LIMITS.MAX_ENTRIES}).`);
+      }
       const file = await fileEntryToFile(entry);
-      const descriptor = await buildFolderDescriptor(relPath, file, counters);
-      descriptors.push(descriptor);
+      collectedFiles.push({ relPath, file });
     }
   };
 
@@ -140,12 +258,11 @@ async function collectFromFileSystemEntries(rootEntries) {
     await walkEntry(entry, "");
   }
 
-  return descriptors;
+  return buildFolderDescriptors(collectedFiles);
 }
 
 async function collectFromFileList(fileList) {
-  const descriptors = [];
-  const counters = { entryCount: 0, totalBytes: 0 };
+  const collectedFiles = [];
   let folderName = "unpacked-extension";
 
   const files = Array.from(fileList || []);
@@ -157,10 +274,10 @@ async function collectFromFileList(fileList) {
       folderName = rawRel.split("/")[0] || folderName;
     }
 
-    const descriptor = await buildFolderDescriptor(rawRel, file, counters);
-    descriptors.push(descriptor);
+    collectedFiles.push({ relPath: rawRel, file });
   }
 
+  const descriptors = await buildFolderDescriptors(collectedFiles);
   return { descriptors, folderName };
 }
 

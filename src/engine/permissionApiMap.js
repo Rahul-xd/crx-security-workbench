@@ -1,17 +1,35 @@
 const JS_EXT_RE = /\.(js|mjs|cjs)$/i;
 const PERM_COUNT_CAP_PER_FILE = 200;
 
+function makeUnambiguousRule(namespace, extra = {}) {
+  return {
+    isImplicit: false,
+    regexPattern: `\\b(?:chrome|browser)\\.${namespace}\\b|\\.${namespace}\\b`,
+    ...extra,
+  };
+}
+
+function makeMethodGuardedRule(namespace, methodsPattern, extra = {}) {
+  return {
+    isImplicit: false,
+    regexPattern: `\\b(?:chrome|browser)\\.${namespace}\\b|\\.${namespace}\\.(?:${methodsPattern})\\b`,
+    ...extra,
+  };
+}
+
 const EXPLICIT_PERMISSION_RULES = {
   // Implicit / behavioral permissions (no direct chrome.<perm> JS API call)
   activeTab: {
     isImplicit: true,
     implicitReason: "Grants temporary host access on user gesture (no dedicated JS API namespace).",
-    regexPattern: "\\b(?:chrome|browser)\\.(?:tabs|scripting)\\.(?:executeScript|insertCSS|captureVisibleTab|sendMessage)\\b",
+    regexPattern:
+      "\\b(?:chrome|browser)\\.(?:tabs|scripting)\\.(?:executeScript|insertCSS|captureVisibleTab|sendMessage)\\b|\\.(?:tabs|scripting)\\.(?:executeScript|insertCSS|captureVisibleTab|sendMessage)\\b",
   },
   unlimitedStorage: {
     isImplicit: true,
     implicitReason: "Removes storage quota limits on chrome.storage / IndexedDB (no dedicated JS API).",
-    regexPattern: "\\b(?:chrome|browser)\\.storage\\b|indexedDB",
+    regexPattern:
+      "\\b(?:chrome|browser)\\.storage\\b|\\.storage\\.(?:local|sync|session|managed)\\.(?:get|set|remove|clear|getBytesInUse|setAccessLevel)\\b|\\.storage\\.onChanged\\b|indexedDB",
   },
   background: {
     isImplicit: true,
@@ -34,154 +52,130 @@ const EXPLICIT_PERMISSION_RULES = {
   },
 
   // MV3 Declarative Net Request (can be 100% static JSON rulesets OR dynamic JS API calls)
-  declarativeNetRequest: {
-    isImplicit: false,
+  declarativeNetRequest: makeUnambiguousRule("declarativeNetRequest", {
     includesDnrStatic: true,
-    regexPattern: "\\b(?:chrome|browser)\\.declarativeNetRequest\\b",
-  },
-  declarativeNetRequestWithHostAccess: {
-    isImplicit: false,
+  }),
+  declarativeNetRequestWithHostAccess: makeUnambiguousRule("declarativeNetRequest", {
     includesDnrStatic: true,
-    regexPattern: "\\b(?:chrome|browser)\\.declarativeNetRequest\\b",
-  },
+  }),
   declarativeNetRequestFeedback: {
     isImplicit: false,
     includesDnrStatic: true,
-    regexPattern: "\\b(?:chrome|browser)\\.declarativeNetRequest\\.(?:getMatchedRules|onRuleMatchedDebug)\\b",
+    regexPattern:
+      "\\b(?:chrome|browser)\\.declarativeNetRequest\\.(?:getMatchedRules|onRuleMatchedDebug)\\b|\\.declarativeNetRequest\\.(?:getMatchedRules|onRuleMatchedDebug)\\b",
   },
 
-  // High-sensitivity Chrome API permissions
-  cookies: {
-    isImplicit: false,
-    regexPattern: "\\b(?:chrome|browser)\\.cookies\\b",
-  },
-  scripting: {
-    isImplicit: false,
-    regexPattern: "\\b(?:chrome|browser)\\.scripting\\b",
-  },
-  webRequest: {
-    isImplicit: false,
-    regexPattern: "\\b(?:chrome|browser)\\.webRequest\\b",
-  },
-  webRequestBlocking: {
-    isImplicit: false,
-    regexPattern: "\\b(?:chrome|browser)\\.webRequest\\b",
-  },
-  tabs: {
-    isImplicit: false,
-    regexPattern: "\\b(?:chrome|browser)\\.tabs\\b",
-  },
-  history: {
-    isImplicit: false,
-    regexPattern: "\\b(?:chrome|browser)\\.history\\b",
-  },
-  downloads: {
-    isImplicit: false,
-    regexPattern: "\\b(?:chrome|browser)\\.downloads\\b",
-  },
+  // Unambiguous Chrome namespaces (safe to match polyfill/bundler wrappers directly via .<ns>)
+  contextMenus: makeUnambiguousRule("contextMenus"),
+  webNavigation: makeUnambiguousRule("webNavigation"),
+  webRequest: makeUnambiguousRule("webRequest"),
+  webRequestBlocking: makeUnambiguousRule("webRequest"),
+  sidePanel: makeUnambiguousRule("sidePanel"),
+  offscreen: makeUnambiguousRule("offscreen"),
+  browsingData: makeUnambiguousRule("browsingData"),
+  tabCapture: makeUnambiguousRule("tabCapture"),
+  desktopCapture: makeUnambiguousRule("desktopCapture"),
+  pageCapture: makeUnambiguousRule("pageCapture"),
+  topSites: makeUnambiguousRule("topSites"),
+  userScripts: makeUnambiguousRule("userScripts"),
+  contentSettings: makeUnambiguousRule("contentSettings"),
+  privacy: makeUnambiguousRule("privacy"),
+  sessions: makeUnambiguousRule("sessions"),
+
+  // Ambiguous namespaces guarded by real Chrome API methods/events on wrapper receivers
   storage: {
     isImplicit: false,
-    regexPattern: "\\b(?:chrome|browser)\\.storage\\b",
+    regexPattern:
+      "\\b(?:chrome|browser)\\.storage\\b|\\.storage\\.(?:local|sync|session|managed)\\.(?:get|set|remove|clear|getBytesInUse|setAccessLevel)\\b|\\.storage\\.onChanged\\b",
   },
-  alarms: {
+  cookies: {
     isImplicit: false,
-    regexPattern: "\\b(?:chrome|browser)\\.alarms\\b",
+    regexPattern:
+      "\\b(?:chrome|browser)\\.cookies\\b|\\.cookies\\.(?:getAll|getAllCookieStores|onChanged)\\b|\\.cookies\\.(?:get|set|remove)\\s*\\((?!\\s*[\"'`])",
   },
-  notifications: {
+  history: makeMethodGuardedRule(
+    "history",
+    "search|getVisits|addUrl|deleteUrl|deleteRange|deleteAll|onVisited|onVisitRemoved"
+  ),
+  idle: makeMethodGuardedRule(
+    "idle",
+    "queryState|setDetectionInterval|getAutoLockDelay|onStateChanged"
+  ),
+  search: {
     isImplicit: false,
-    regexPattern: "\\b(?:chrome|browser)\\.notifications\\b",
+    regexPattern: "\\b(?:chrome|browser)\\.search\\b|\\.search\\.query\\s*\\(",
   },
-  contextMenus: {
-    isImplicit: false,
-    regexPattern: "\\b(?:chrome|browser)\\.contextMenus\\b",
-  },
-  offscreen: {
-    isImplicit: false,
-    regexPattern: "\\b(?:chrome|browser)\\.offscreen\\b",
-  },
-  sidePanel: {
-    isImplicit: false,
-    regexPattern: "\\b(?:chrome|browser)\\.sidePanel\\b",
-  },
-  debugger: {
-    isImplicit: false,
-    regexPattern: "\\b(?:chrome|browser)\\.debugger\\b",
-  },
-  proxy: {
-    isImplicit: false,
-    regexPattern: "\\b(?:chrome|browser)\\.proxy\\b",
-  },
+  tabs: makeMethodGuardedRule(
+    "tabs",
+    "query|create|remove|sendMessage|connect|executeScript|insertCSS|captureVisibleTab|getCurrent|reload|onUpdated|onRemoved|onActivated|onCreated"
+  ),
+  notifications: makeMethodGuardedRule(
+    "notifications",
+    "create|update|clear|getAll|getPermissionLevel|onClicked|onClosed|onButtonClicked"
+  ),
+  downloads: makeMethodGuardedRule(
+    "downloads",
+    "download|search|pause|resume|cancel|erase|open|show|showDefaultFolder|removeFile|acceptDanger|setShelfEnabled|setUiOptions|onCreated|onChanged|onErased"
+  ),
+  scripting: makeMethodGuardedRule(
+    "scripting",
+    "executeScript|insertCSS|removeCSS|registerContentScripts|unregisterContentScripts|getRegisteredContentScripts|updateContentScripts"
+  ),
+  alarms: makeMethodGuardedRule("alarms", "create|get|getAll|clear|clearAll|onAlarm"),
+  bookmarks: makeMethodGuardedRule(
+    "bookmarks",
+    "get|getChildren|getRecent|getTree|getSubTree|search|create|move|update|remove|removeTree|onCreated|onRemoved|onChanged|onMoved|onChildrenReordered|onImportBegan|onImportEnded"
+  ),
+  identity: makeMethodGuardedRule(
+    "identity",
+    "getAccounts|getAuthToken|getProfileUserInfo|removeCachedAuthToken|clearAllCachedAuthTokens|launchWebAuthFlow|getRedirectURL|onSignInChanged"
+  ),
+  management: makeMethodGuardedRule(
+    "management",
+    "getAll|get|getSelf|getPermissionWarningsById|getPermissionWarningsByManifest|setEnabled|uninstall|uninstallSelf|launchApp|createAppShortcut|setLaunchType|generateAppForLink|onInstalled|onUninstalled|onEnabled|onDisabled"
+  ),
+  proxy: makeMethodGuardedRule("proxy", "settings|onProxyError"),
+  debugger: makeMethodGuardedRule(
+    "debugger",
+    "attach|detach|sendCommand|getTargets|onEvent|onDetach"
+  ),
   nativeMessaging: {
     isImplicit: false,
-    regexPattern: "\\b(?:chrome|browser)\\.runtime\\.(?:connectNative|sendNativeMessage)\\b",
-  },
-  identity: {
-    isImplicit: false,
-    regexPattern: "\\b(?:chrome|browser)\\.identity\\b",
-  },
-  bookmarks: {
-    isImplicit: false,
-    regexPattern: "\\b(?:chrome|browser)\\.bookmarks\\b",
-  },
-  management: {
-    isImplicit: false,
-    regexPattern: "\\b(?:chrome|browser)\\.management\\b",
-  },
-  webNavigation: {
-    isImplicit: false,
-    regexPattern: "\\b(?:chrome|browser)\\.webNavigation\\b",
-  },
-  browsingData: {
-    isImplicit: false,
-    regexPattern: "\\b(?:chrome|browser)\\.browsingData\\b",
-  },
-  privacy: {
-    isImplicit: false,
-    regexPattern: "\\b(?:chrome|browser)\\.privacy\\b",
-  },
-  sessions: {
-    isImplicit: false,
-    regexPattern: "\\b(?:chrome|browser)\\.sessions\\b",
-  },
-  topSites: {
-    isImplicit: false,
-    regexPattern: "\\b(?:chrome|browser)\\.topSites\\b",
-  },
-  desktopCapture: {
-    isImplicit: false,
-    regexPattern: "\\b(?:chrome|browser)\\.desktopCapture\\b",
-  },
-  tabCapture: {
-    isImplicit: false,
-    regexPattern: "\\b(?:chrome|browser)\\.tabCapture\\b",
-  },
-  pageCapture: {
-    isImplicit: false,
-    regexPattern: "\\b(?:chrome|browser)\\.pageCapture\\b",
-  },
-  userScripts: {
-    isImplicit: false,
-    regexPattern: "\\b(?:chrome|browser)\\.userScripts\\b",
-  },
-  contentSettings: {
-    isImplicit: false,
-    regexPattern: "\\b(?:chrome|browser)\\.contentSettings\\b",
+    regexPattern:
+      "\\b(?:chrome|browser)\\.runtime\\.(?:connectNative|sendNativeMessage)\\b|\\.runtime\\.(?:connectNative|sendNativeMessage)\\b",
   },
   favicon: {
     isImplicit: false,
-    regexPattern: "_favicon\\/|\\b(?:chrome|browser)\\.runtime\\.getURL\\s*\\(\\s*[\"']\\/?_favicon",
+    regexPattern:
+      "_favicon\\/|\\b(?:chrome|browser)\\.runtime\\.getURL\\s*\\(\\s*[\"']\\/?_favicon|\\.runtime\\.getURL\\s*\\(\\s*[\"']\\/?_favicon",
+  },
+
+  // Dotted sub-permissions
+  "downloads.open": {
+    isImplicit: false,
+    regexPattern: "\\b(?:chrome|browser)\\.downloads\\.open\\b|\\.downloads\\.open\\b",
+  },
+  "downloads.shelf": {
+    isImplicit: false,
+    regexPattern:
+      "\\b(?:chrome|browser)\\.downloads\\.setShelfEnabled\\b|\\.downloads\\.setShelfEnabled\\b",
+  },
+  "downloads.ui": {
+    isImplicit: false,
+    regexPattern:
+      "\\b(?:chrome|browser)\\.downloads\\.setUiOptions\\b|\\.downloads\\.setUiOptions\\b",
   },
   "system.cpu": {
     isImplicit: false,
-    regexPattern: "\\b(?:chrome|browser)\\.system\\.cpu\\b",
+    regexPattern: "\\b(?:chrome|browser)\\.system\\.cpu\\b|\\.system\\.cpu\\b",
   },
   "system.memory": {
     isImplicit: false,
-    regexPattern: "\\b(?:chrome|browser)\\.system\\.memory\\b",
+    regexPattern: "\\b(?:chrome|browser)\\.system\\.memory\\b|\\.system\\.memory\\b",
   },
   "system.storage": {
     isImplicit: false,
-    regexPattern: "\\b(?:chrome|browser)\\.system\\.storage\\b",
+    regexPattern: "\\b(?:chrome|browser)\\.system\\.storage\\b|\\.system\\.storage\\b",
   },
 };
 
@@ -215,9 +209,14 @@ export function getPermissionRule(permission) {
     };
   }
 
+  const escaped = escapeRegex(perm);
+  const regexPattern = perm.includes(".")
+    ? `\\b(?:chrome|browser)\\.${escaped}\\b|\\.${escaped}\\b`
+    : `\\b(?:chrome|browser)\\.${escaped}\\b`;
+
   return {
     permission: perm,
-    regexPattern: `\\b(?:chrome|browser)\\.${escapeRegex(perm)}\\b`,
+    regexPattern,
     isImplicit: false,
     implicitReason: "",
     includesDnrStatic: false,
@@ -229,7 +228,9 @@ export function getPermissionRule(permission) {
  * `permissions` and `optional_permissions`. Returns a plain JSON-serializable object map.
  */
 export function computePermissionUsageCounts(permissions, files, dnrSummary = null) {
-  const uniquePerms = [...new Set((permissions ?? []).filter((p) => typeof p === "string" && p.trim()))];
+  const uniquePerms = [
+    ...new Set((permissions ?? []).filter((p) => typeof p === "string" && p.trim())),
+  ];
   const usageMap = {};
 
   if (uniquePerms.length === 0) {

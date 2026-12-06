@@ -18,6 +18,7 @@ const CONTEXT_PRIORITY = {
 
 const MIN_CHUNK_TOKENS = 10000;
 const CHARS_PER_TOKEN = 4;
+const MAX_EXPORTED_INFO_FLOWS = 40;
 
 /**
  * Allowlist-only media Base64 data-URI matcher (>= 200 base64 chars).
@@ -267,6 +268,7 @@ function buildPreambleXml(report, selectedSet, dnrRuleSet, options = {}) {
     maxCssUrls = 150,
     watchlist = [],
     whitelist = [],
+    includeInfoFlows = false,
   } = options;
   const meta = report.metadata ?? {};
   const files = report.files ?? [];
@@ -364,21 +366,51 @@ function buildPreambleXml(report, selectedSet, dnrRuleSet, options = {}) {
   }
   out.push(`  </manifest_audit>`);
 
-  // 4. Cross-Context Flows
-  out.push(`  <cross_context_flows count="${flows.length}">`);
-  for (const f of flows) {
+  // 4. Compact Cross-Context Flows (always include CRITICAL/HIGH/MEDIUM; optional capped INFO)
+  const nonInfoFlows = flows.filter((f) => f.risk !== "INFO");
+  const infoFlows = flows.filter((f) => f.risk === "INFO");
+  const includedInfoFlows = includeInfoFlows
+    ? infoFlows.slice(0, MAX_EXPORTED_INFO_FLOWS)
+    : [];
+  const exportedFlows = [...nonInfoFlows, ...includedInfoFlows];
+  const omittedInfoCount = infoFlows.length - includedInfoFlows.length;
+
+  if (exportedFlows.length === 0) {
     out.push(
-      `    <flow id="${escapeXml(f.id)}" risk="${escapeXml(f.risk)}" channel="${escapeXml(f.channel)}" key="${escapeXml(f.key)}" reason="${escapeXml(f.reason)}">`
+      `  <cross_context_flows total="${flows.length}" included="0" omitted_info="${omittedInfoCount}" />`
     );
+  } else {
     out.push(
-      `      <sender file="${escapeXml(f.sender.file)}" context="${escapeXml(f.sender.context)}" line="${f.sender.line}" api="${escapeXml(f.sender.api)}" />`
+      `  <cross_context_flows total="${flows.length}" included="${exportedFlows.length}" omitted_info="${omittedInfoCount}">`
     );
-    out.push(
-      `      <receiver file="${escapeXml(f.receiver.file)}" context="${escapeXml(f.receiver.context)}" line="${f.receiver.line}" api="${escapeXml(f.receiver.api)}" nearby_sinks="${escapeXml((f.receiver.nearbySinks ?? []).join(","))}" />`
-    );
-    out.push(`    </flow>`);
+    for (const f of exportedFlows) {
+      const fromSpec = `${f.sender.file}:${f.sender.line}(${f.sender.context})`;
+      const toSpec = `${f.receiver.file}:${f.receiver.line}(${f.receiver.context})`;
+      const apiSpec = `${f.sender.api} -> ${f.receiver.api}`;
+      const sinksList = (f.receiver.nearbySinks ?? []).join(",");
+      const occurrences = Number(f.occurrences) || 1;
+
+      const attrs = [
+        `id="${escapeXml(f.id)}"`,
+        `risk="${escapeXml(f.risk)}"`,
+        `channel="${escapeXml(f.channel)}"`,
+        `key="${escapeXml(f.key)}"`,
+        `from="${escapeXml(fromSpec)}"`,
+        `to="${escapeXml(toSpec)}"`,
+        `api="${escapeXml(apiSpec)}"`,
+      ];
+      if (sinksList) {
+        attrs.push(`sinks="${escapeXml(sinksList)}"`);
+      }
+      if (occurrences > 1) {
+        attrs.push(`occurrences="${occurrences}"`);
+      }
+      attrs.push(`reason="${escapeXml(f.reason)}"`);
+
+      out.push(`    <flow ${attrs.join(" ")} />`);
+    }
+    out.push(`  </cross_context_flows>`);
   }
-  out.push(`  </cross_context_flows>`);
 
   // 5. Security Findings
   out.push(`  <security_findings count="${findings.length}">`);
@@ -585,7 +617,7 @@ function buildPartHeaderText(presetId, partIndex, totalParts) {
 /**
  * Priority-ordered, token-bounded, boundary-aware chunked Gemini XML exporter.
  * Accepts optional `watchlist` / `whitelist` arrays to classify and prioritize `<extracted_urls>`
- * while omitting XML-namespace boilerplate.
+ * while omitting XML-namespace boilerplate, and `includeInfoFlows` to control INFO flow export.
  */
 export function exportChunkedGeminiXml(report, options = {}) {
   const {
@@ -593,6 +625,7 @@ export function exportChunkedGeminiXml(report, options = {}) {
     maxTokensPerChunk = 120000,
     stripMediaB64 = true,
     useCanonicalContent = true,
+    includeInfoFlows = false,
     promptPreset = "none",
     watchlist = [],
     whitelist = [],
@@ -628,6 +661,7 @@ export function exportChunkedGeminiXml(report, options = {}) {
   const preambleXml = buildPreambleXml(report, selectedSet, dnrRuleSet, {
     watchlist,
     whitelist,
+    includeInfoFlows: Boolean(includeInfoFlows),
   });
   let strippedB64Count = 0;
 
@@ -816,6 +850,7 @@ export function exportGeminiXml(report, options = {}) {
     maxTokensPerChunk: 0,
     stripMediaB64: options.stripMediaB64 ?? false,
     useCanonicalContent: options.useCanonicalContent ?? true,
+    includeInfoFlows: options.includeInfoFlows ?? false,
     promptPreset: options.promptPreset ?? "none",
     watchlist: options.watchlist ?? [],
     whitelist: options.whitelist ?? [],

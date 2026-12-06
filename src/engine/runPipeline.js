@@ -19,7 +19,7 @@ import {
   formatHtmlOrCss,
 } from "./astNormalizer.js";
 import { analyzeJavaScriptFile, extractUrlsFromCss } from "./astAnalyzer.js";
-import { linkCrossContextFlows } from "./flowLinker.js";
+import { linkCrossContextFlowsWithStats } from "./flowLinker.js";
 import { computePermissionUsageCounts } from "./permissionApiMap.js";
 
 export const FORMAT_TIER_LIMITS = {
@@ -33,6 +33,12 @@ const JS_EXT_RE = /\.(js|mjs|cjs)$/i;
 const CSS_EXT_RE = /\.css$/i;
 const JSON_EXT_RE = /\.json$/i;
 const HTML_EXT_RE = /\.html?$/i;
+const SVG_EXT_RE = /\.svg$/i;
+const SVG_ACTIVE_CONTENT_RE = new RegExp(
+  "<scr" +
+    "ipt\\b|<foreignObject\\b|\\bon(?:load|error|click|mouseover|focus|animationstart)\\s*=|javascript\\s*:",
+  "i"
+);
 const SEVERITY_ORDER = { CRITICAL: 0, HIGH: 1, MEDIUM: 2, LOW: 3 };
 
 const BASE_FINDING_RULES = new Set([
@@ -59,6 +65,7 @@ const BASE_FINDING_RULES = new Set([
   "BINARY_WASM_PRESENT",
   "TROJAN_VENDOR_API",
   "OBFUSCATED_OR_HIGH_ENTROPY",
+  "SVG_ACTIVE_CONTENT",
 ]);
 
 function yieldTick() {
@@ -82,7 +89,13 @@ function countDeobfTransforms(stats) {
   );
 }
 
-function computeStatsFromFiles(files, cssUrls, dnrSummary, durationMs) {
+function computeStatsFromFiles(
+  files,
+  cssUrls,
+  dnrSummary,
+  durationMs,
+  omittedWildcardFlows = 0
+) {
   let textFiles = 0;
   let binaryFiles = 0;
   let wasmFiles = 0;
@@ -172,6 +185,7 @@ function computeStatsFromFiles(files, cssUrls, dnrSummary, durationMs) {
     cssUrlCount: cssUrls.length,
     dnrRulesets: dnrSummary?.totalRulesets ?? 0,
     dnrTotalRules: dnrSummary?.totalRules ?? 0,
+    omittedWildcardFlows,
     durationMs,
   };
 }
@@ -459,6 +473,24 @@ export async function runPipeline(input, options = {}) {
         cssUrls.push(...foundCssUrls);
       }
     }
+
+    if (SVG_EXT_RE.test(file.path) && file.content) {
+      const svgMatch = SVG_ACTIVE_CONTENT_RE.exec(file.content);
+      if (svgMatch) {
+        let line = 1;
+        for (let idx = 0; idx < svgMatch.index; idx++) {
+          if (file.content.charCodeAt(idx) === 10) line += 1;
+        }
+        findings.push({
+          severity: "HIGH",
+          ruleId: "SVG_ACTIVE_CONTENT",
+          file: file.path,
+          line,
+          context: file.contexts[0] ?? "UNKNOWN",
+          message: `SVG contains active markup ("${svgMatch[0].trim()}") — inspect for embedded script or XSS risk.`,
+        });
+      }
+    }
   }
 
   const jsFiles = files.filter((f) => !f.isBinary && JS_EXT_RE.test(f.path));
@@ -579,10 +611,16 @@ export async function runPipeline(input, options = {}) {
   const permissionUsage = computePermissionUsageCounts(allDeclaredPerms, files, dnrSummary);
 
   reportProgress(onProgress, "link", 93, "Linking cross-context flows and ranking risks...");
-  const flows = linkCrossContextFlows(endpoints);
+  const { flows, omittedWildcardFlows } = linkCrossContextFlowsWithStats(endpoints);
   const normalizedFindings = sortAndIdFindings(findings);
   const durationMs = Math.round(performance.now() - start);
-  const stats = computeStatsFromFiles(files, cssUrls, dnrSummary, durationMs);
+  const stats = computeStatsFromFiles(
+    files,
+    cssUrls,
+    dnrSummary,
+    durationMs,
+    omittedWildcardFlows
+  );
 
   reportProgress(onProgress, "done", 100, "Analysis complete.");
 
@@ -896,7 +934,7 @@ export function rebuildDerivedPackageData(cache) {
     }
   }
 
-  const flows = linkCrossContextFlows(endpoints);
+  const { flows, omittedWildcardFlows } = linkCrossContextFlowsWithStats(endpoints);
   const findings = sortAndIdFindings(combinedFindings);
   const manifestEntrypoints = computeManifestEntrypointsStatus(
     cache.metadata?.manifestEntrypoints,
@@ -925,7 +963,8 @@ export function rebuildDerivedPackageData(cache) {
     files,
     cssUrls,
     cache.metadata?.dnrSummary ?? null,
-    cache.durationMs
+    cache.durationMs,
+    omittedWildcardFlows
   );
 
   return {

@@ -340,6 +340,20 @@ function ExportModalContent({ onClose }) {
                 />
                 <span>Use Formatted / Deobfuscated Code (canonical line numbers)</span>
               </label>
+
+              <label className="flex cursor-pointer items-center gap-2 select-none">
+                <input
+                  type="checkbox"
+                  checked={Boolean(exportOptions.includeInfoFlows)}
+                  onChange={(e) =>
+                    updateExportOptions({
+                      includeInfoFlows: e.target.checked,
+                    })
+                  }
+                  className="h-3.5 w-3.5 accent-sky-500"
+                />
+                <span>Include INFO Cross-Context Flows (capped at 40)</span>
+              </label>
             </div>
           </div>
 

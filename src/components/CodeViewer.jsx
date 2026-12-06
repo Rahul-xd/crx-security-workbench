@@ -747,7 +747,10 @@ function BinaryForensicCard({ file }) {
               First 16 Magic Bytes (Hex)
             </dt>
             <dd className="mt-1.5 rounded bg-slate-900 px-2.5 py-2 font-mono text-xs tracking-wider text-sky-300">
-              {file.magicHex || "Not extracted (exceeded binary magic cap)"}
+              {file.magicHex ||
+                (file.skippedReason === "binary_magic_skipped_size"
+                  ? "Magic bytes skipped (>256 KB binary — kept uninflated to save RAM)"
+                  : "Not extracted (exceeded binary magic cap)")}
             </dd>
           </div>
         </dl>
@@ -774,6 +777,7 @@ export default function CodeViewer() {
   const [copiedFile, setCopiedFile] = useState(false);
   const [sinksDrawerOpen, setSinksDrawerOpen] = useState(false);
   const [sinkSeverityFilter, setSinkSeverityFilter] = useState("ALL");
+  const [dismissedLongLineBanner, setDismissedLongLineBanner] = useState(false);
 
   const editorHostRef = useRef(null);
   const viewRef = useRef(null);
@@ -916,11 +920,13 @@ export default function CodeViewer() {
     setCopiedFile(false);
     setSinksDrawerOpen(false);
     setSinkSeverityFilter("ALL");
+    setDismissedLongLineBanner(false);
     sinkStepCursorRef.current = { path: activePath, index: -1 };
   }, [activePath]);
 
   useEffect(() => {
     setCopiedFile(false);
+    setDismissedLongLineBanner(false);
   }, [effectiveViewMode]);
 
   // Step through active file sinks (wired to drawer Prev/Next buttons and `[` / `]` shortcuts)
@@ -1463,35 +1469,57 @@ export default function CodeViewer() {
       )}
 
       {/* Ultra-Long Line Wrapping Guard Banner */}
-      {showCodeEditor && ultraLongLine && (
+      {showCodeEditor && ultraLongLine && !dismissedLongLineBanner && !isSkippedTier3Js && (
         <div className="flex shrink-0 items-center justify-between gap-2 border-b border-orange-900/70 bg-orange-950/35 px-3 py-1.5 text-[11px] text-orange-200">
           <span className="flex items-center gap-1.5">
             <TriangleAlert className="h-3.5 w-3.5 shrink-0 text-orange-400" />
             <span>
-              Ultra-long minified line (&gt;4,000 chars) detected — line wrapping is paused to
-              prevent editor lag.
+              {effectiveViewMode === "canonical" &&
+              (activeFile.normalizationMode === "ast-astring" ||
+                (!isJs && activeFile.normalizationMode !== "none"))
+                ? "Contains a >4,000-char literal/data line — wrapping stays paused for smooth scrolling."
+                : "Ultra-long minified line (>4,000 chars) detected — line wrapping is paused to prevent editor lag."}
             </span>
           </span>
-          {effectiveViewMode === "raw" ? (
-            <button
-              type="button"
-              onClick={() => setActiveViewMode("canonical")}
-              className="shrink-0 rounded border border-orange-700 bg-orange-900/70 px-2 py-0.5 text-[10px] font-semibold text-orange-100 hover:bg-orange-800"
-            >
-              Switch to Formatted
-            </button>
-          ) : (
-            (isJs || isFormattableNonJs) && (
+
+          <div className="flex shrink-0 items-center gap-1.5">
+            {effectiveViewMode === "raw" ? (
+              <button
+                type="button"
+                onClick={() => setActiveViewMode("canonical")}
+                className="rounded border border-orange-700 bg-orange-900/70 px-2 py-0.5 text-[10px] font-semibold text-orange-100 hover:bg-orange-800"
+              >
+                Switch to Formatted
+              </button>
+            ) : activeFile.normalizationMode === "none" && (isJs || isFormattableNonJs) ? (
               <button
                 type="button"
                 disabled={isAnyFileBusy}
                 onClick={() => normalizeActiveFile(isJs ? "light" : "auto")}
-                className="shrink-0 rounded bg-orange-600 px-2.5 py-0.5 text-[10px] font-bold text-white hover:bg-orange-500 disabled:cursor-not-allowed disabled:opacity-50"
+                className="rounded bg-orange-600 px-2.5 py-0.5 text-[10px] font-bold text-white hover:bg-orange-500 disabled:cursor-not-allowed disabled:opacity-50"
               >
                 {isActiveFileBusy ? "Formatting..." : "Format File"}
               </button>
-            )
-          )}
+            ) : activeFile.normalizationMode === "light-format" && isJs ? (
+              <button
+                type="button"
+                disabled={isAnyFileBusy}
+                onClick={() => normalizeActiveFile("deep-ast")}
+                className="rounded bg-violet-600 px-2.5 py-0.5 text-[10px] font-bold text-white hover:bg-violet-500 disabled:cursor-not-allowed disabled:opacity-50"
+              >
+                {isActiveFileBusy ? "Deobfuscating..." : "Deep Deobfuscate (AST)"}
+              </button>
+            ) : null}
+
+            <button
+              type="button"
+              onClick={() => setDismissedLongLineBanner(true)}
+              className="rounded p-0.5 text-orange-300 hover:bg-orange-900/70 hover:text-white"
+              title="Dismiss banner for this file"
+            >
+              <X className="h-3.5 w-3.5" />
+            </button>
+          </div>
         </div>
       )}
 

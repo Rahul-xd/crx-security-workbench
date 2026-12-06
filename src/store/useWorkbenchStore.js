@@ -70,6 +70,7 @@ export const DEFAULT_EXPORT_OPTIONS = {
   maxTokensPerChunk: 120000, // 0 = single file
   stripMediaB64: true,
   useCanonicalContent: true,
+  includeInfoFlows: false,
   promptPreset: "none",
 };
 
@@ -142,6 +143,10 @@ function sanitizeExportOptions(raw, base = DEFAULT_EXPORT_OPTIONS) {
       typeof src.useCanonicalContent === "boolean"
         ? src.useCanonicalContent
         : base.useCanonicalContent,
+    includeInfoFlows:
+      typeof src.includeInfoFlows === "boolean"
+        ? src.includeInfoFlows
+        : base.includeInfoFlows,
     promptPreset,
   };
 }
@@ -973,7 +978,7 @@ export const useWorkbenchStore = create((set, get) => ({
       activePermissionAudit: auditInfo,
       globalSearchOptions: {
         isRegex: true,
-        caseSensitive: false,
+        caseSensitive: true,
         wholeWord: false,
         scope: validScope,
       },
@@ -1323,6 +1328,7 @@ export const useWorkbenchStore = create((set, get) => ({
       selectedPaths,
       stripMediaB64: exportOptions.stripMediaB64,
       useCanonicalContent: exportOptions.useCanonicalContent,
+      includeInfoFlows: exportOptions.includeInfoFlows,
       promptPreset: exportOptions.promptPreset,
       watchlist: urlWatchlist,
       whitelist: urlWhitelist,
