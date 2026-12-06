@@ -10,6 +10,8 @@ import {
 import {
   estimateSelectedTokens,
   exportGeminiXml,
+  exportChunkedGeminiXml,
+  GEMINI_PROMPT_PRESETS,
 } from "../engine/xmlExporter.js";
 import {
   DEFAULT_IGNORE_GLOBS,
@@ -26,6 +28,7 @@ import {
 
 const IGNORE_GLOBS_STORAGE_KEY = "ignore_globs";
 const SELECTION_RULES_STORAGE_KEY = "selection_rules";
+const EXPORT_OPTIONS_STORAGE_KEY = "export_options";
 const WORD_WRAP_STORAGE_KEY = "word_wrap";
 const LEFT_PANE_WIDTH_KEY = "left_pane_width";
 const RIGHT_PANE_WIDTH_KEY = "right_pane_width";
@@ -55,6 +58,13 @@ export const DEFAULT_SELECTION_RULES = {
   riskyOnly: false,
 };
 
+export const DEFAULT_EXPORT_OPTIONS = {
+  maxTokensPerChunk: 120000, // 0 = single file
+  stripMediaB64: true,
+  useCanonicalContent: true,
+  promptPreset: "none",
+};
+
 export const DEFAULT_GLOBAL_SEARCH_OPTIONS = {
   isRegex: false,
   caseSensitive: false,
@@ -76,6 +86,31 @@ function clampNumber(value, min, max, fallback) {
   const num = Number(value);
   if (!Number.isFinite(num)) return fallback;
   return Math.min(max, Math.max(min, Math.round(num)));
+}
+
+function sanitizeExportOptions(raw, base = DEFAULT_EXPORT_OPTIONS) {
+  const src = raw && typeof raw === "object" ? raw : {};
+  const rawMaxTokens =
+    src.maxTokensPerChunk !== undefined ? Number(src.maxTokensPerChunk) : base.maxTokensPerChunk;
+  const maxTokensPerChunk =
+    Number.isFinite(rawMaxTokens) && rawMaxTokens >= 0 ? Math.trunc(rawMaxTokens) : base.maxTokensPerChunk;
+
+  const presetCandidate =
+    typeof src.promptPreset === "string" ? src.promptPreset : base.promptPreset;
+  const promptPreset = Object.prototype.hasOwnProperty.call(GEMINI_PROMPT_PRESETS, presetCandidate)
+    ? presetCandidate
+    : "none";
+
+  return {
+    maxTokensPerChunk,
+    stripMediaB64:
+      typeof src.stripMediaB64 === "boolean" ? src.stripMediaB64 : base.stripMediaB64,
+    useCanonicalContent:
+      typeof src.useCanonicalContent === "boolean"
+        ? src.useCanonicalContent
+        : base.useCanonicalContent,
+    promptPreset,
+  };
 }
 
 function loadInitialIgnoreGlobs() {
@@ -121,6 +156,11 @@ function loadInitialSelectionRules() {
     includeLocale: typeof saved.includeLocale === "boolean" ? saved.includeLocale : false,
     riskyOnly: typeof saved.riskyOnly === "boolean" ? saved.riskyOnly : false,
   };
+}
+
+function loadInitialExportOptions() {
+  const saved = storageGetJson(EXPORT_OPTIONS_STORAGE_KEY, null);
+  return sanitizeExportOptions(saved, DEFAULT_EXPORT_OPTIONS);
 }
 
 function pickInitialActivePath(files) {
@@ -268,6 +308,7 @@ export const useWorkbenchStore = create((set, get) => ({
   includedOnly: false,
   ignoreGlobs: loadInitialIgnoreGlobs(),
   selectionRules: loadInitialSelectionRules(),
+  exportOptions: loadInitialExportOptions(),
   leftPaneWidth: loadInitialLeftPaneWidth(),
   rightPaneWidth: loadInitialRightPaneWidth(),
   globalSearchQuery: "",
@@ -850,6 +891,19 @@ export const useWorkbenchStore = create((set, get) => ({
     });
   },
 
+  updateExportOptions: (patch) => {
+    const current = get().exportOptions;
+    const next = sanitizeExportOptions(patch, current);
+    storageSetJson(EXPORT_OPTIONS_STORAGE_KEY, next);
+    set({ exportOptions: next });
+  },
+
+  resetExportOptions: () => {
+    const next = { ...DEFAULT_EXPORT_OPTIONS };
+    storageSetJson(EXPORT_OPTIONS_STORAGE_KEY, next);
+    set({ exportOptions: next });
+  },
+
   toggleFileSelection: (path) => {
     const { report, selectedPaths } = get();
     if (!report) return;
@@ -985,9 +1039,28 @@ export const useWorkbenchStore = create((set, get) => ({
     });
   },
 
+  buildChunkedXmlBundle: (overrideOptions = null) => {
+    const { report, selectedPaths, exportOptions } = get();
+    if (!report) return null;
+
+    const merged = overrideOptions
+      ? sanitizeExportOptions(overrideOptions, exportOptions)
+      : exportOptions;
+
+    return exportChunkedGeminiXml(report, {
+      ...merged,
+      selectedPaths,
+    });
+  },
+
   buildXmlBundle: () => {
-    const { report, selectedPaths } = get();
+    const { report, selectedPaths, exportOptions } = get();
     if (!report) return "";
-    return exportGeminiXml(report, { selectedPaths });
+    return exportGeminiXml(report, {
+      selectedPaths,
+      stripMediaB64: exportOptions.stripMediaB64,
+      useCanonicalContent: exportOptions.useCanonicalContent,
+      promptPreset: exportOptions.promptPreset,
+    });
   },
 }));
