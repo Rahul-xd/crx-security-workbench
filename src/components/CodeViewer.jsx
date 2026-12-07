@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useRef, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
   Compartment,
   EditorState,
@@ -55,17 +55,41 @@ import {
   ChevronUp,
   ChevronLeft,
   ChevronRight,
+  ArrowLeft,
+  ArrowRight,
   Flame,
 } from "lucide-react";
 import { hasUltraLongLine } from "../engine/astNormalizer.js";
+import {
+  SYMBOL_INDEX_LIMITS,
+  findSymbolAtOffset,
+} from "../engine/symbolIndexer.js";
 import { useWorkbenchStore } from "../store/useWorkbenchStore.js";
 import { getContextTooltip } from "../utils/contextMeta.js";
 
-const JS_EXT_RE = /\.(js|mjs|cjs)$/i;
+const JS_EXT_RE = /\.(js|mjs|cjs|jsx|ts|tsx)$/i;
 const FORMATTABLE_NON_JS_RE = /\.(json|html?|css)$/i;
 const SEARCH_COUNT_DEBOUNCE_THRESHOLD = 100_000;
 const SEARCH_COUNT_DEBOUNCE_MS = 120;
 const SEARCH_COUNT_CAP = 1000;
+const POPOVER_WIDTH_PX = 360;
+const POPOVER_FLIP_THRESHOLD_PX = 230;
+
+const BRIDGE_API_CALLEES = new Set([
+  "sendMessage",
+  "onMessage",
+  "onMessageExternal",
+  "addListener",
+  "postMessage",
+  "connect",
+  "onConnect",
+  "onConnectExternal",
+  "onChanged",
+  "set",
+  "get",
+]);
+
+const IDENT_CHAR_RE = /[A-Za-z0-9_$]/;
 
 const SINK_CATEGORY_ORDER = ["RHC/EVAL", "CHROME_API", "NETWORK", "DOM", "BRIDGE"];
 
@@ -97,8 +121,17 @@ const SINK_CATEGORY_META = {
   },
 };
 
+const RISK_BADGE_CLASSES = {
+  CRITICAL: "border-red-700 bg-red-950/90 text-red-200",
+  HIGH: "border-orange-700 bg-orange-950/90 text-orange-200",
+  MEDIUM: "border-amber-700 bg-amber-950/90 text-amber-200",
+  INFO: "border-sky-800 bg-sky-950/90 text-sky-200",
+};
+
 const setHighlightsEffect = StateEffect.define();
+const setFlowGutterEffect = StateEffect.define();
 const wrapCompartment = new Compartment();
+const flowGutterCompartment = new Compartment();
 
 async function copyTextSafe(text) {
   if (navigator.clipboard && typeof navigator.clipboard.writeText === "function") {
@@ -416,6 +449,46 @@ class SinkGutterMarker extends GutterMarker {
   }
 }
 
+class FlowGutterMarker extends GutterMarker {
+  constructor(lineNum, hasChain, tooltip, onClickRef) {
+    super();
+    this.lineNum = lineNum;
+    this.hasChain = hasChain;
+    this.tooltip = tooltip;
+    this.onClickRef = onClickRef;
+  }
+
+  eq(other) {
+    return (
+      other instanceof FlowGutterMarker &&
+      this.lineNum === other.lineNum &&
+      this.hasChain === other.hasChain &&
+      this.tooltip === other.tooltip
+    );
+  }
+
+  toDOM() {
+    const btn = document.createElement("button");
+    btn.type = "button";
+    btn.textContent = "⇄";
+    btn.title = this.tooltip;
+    btn.className = this.hasChain
+      ? "cm-flow-marker cm-flow-marker-chain"
+      : "cm-flow-marker";
+    btn.addEventListener("mousedown", (e) => {
+      e.preventDefault();
+      e.stopPropagation();
+      const rect = btn.getBoundingClientRect();
+      this.onClickRef.current?.(this.lineNum, {
+        left: rect.right + 4,
+        top: rect.top,
+        bottom: rect.bottom,
+      });
+    });
+    return btn;
+  }
+}
+
 function clampLine(rawLine, maxLines) {
   const parsed = Number.isFinite(Number(rawLine)) ? Math.trunc(Number(rawLine)) : 1;
   return Math.min(Math.max(1, parsed), Math.max(1, maxLines));
@@ -509,6 +582,43 @@ function buildGutterMarkers(doc, payload) {
   return builder.finish();
 }
 
+function buildFlowGutterMarkers(doc, lineMap, onClickRef) {
+  if (!lineMap || lineMap.size === 0) return RangeSet.empty;
+
+  const maxLines = doc.lines;
+  const normalizedByLine = new Map();
+
+  for (const [rawLine, targets] of lineMap.entries()) {
+    if (!Array.isArray(targets) || targets.length === 0) continue;
+    const clamped = clampLine(rawLine, maxLines);
+    if (!normalizedByLine.has(clamped)) {
+      normalizedByLine.set(clamped, []);
+    }
+    normalizedByLine.get(clamped).push(...targets);
+  }
+
+  const sortedLines = [...normalizedByLine.keys()].sort((a, b) => a - b);
+  const builder = new RangeSetBuilder();
+
+  for (const lineNum of sortedLines) {
+    const targets = normalizedByLine.get(lineNum);
+    const hasChain = targets.some((t) => t.kind === "chain");
+    const uniqueCount = getUniqueFlowLocations(targets).length;
+    const tooltip =
+      uniqueCount === 1
+        ? `Jump to ${targets[0].targetFile}:L${targets[0].targetLine} (${targets[0].route})`
+        : `${targets.length} cross-context links on L${lineNum} — click to inspect`;
+    const lineStart = doc.line(lineNum).from;
+    builder.add(
+      lineStart,
+      lineStart,
+      new FlowGutterMarker(lineNum, hasChain, tooltip, onClickRef)
+    );
+  }
+
+  return builder.finish();
+}
+
 const lineHighlightField = StateField.define({
   create() {
     return Decoration.none;
@@ -544,9 +654,35 @@ const sinkGutterField = StateField.define({
   },
 });
 
+const flowGutterField = StateField.define({
+  create() {
+    return RangeSet.empty;
+  },
+  update(markers, tr) {
+    for (const effect of tr.effects) {
+      if (effect.is(setFlowGutterEffect)) {
+        return buildFlowGutterMarkers(
+          tr.state.doc,
+          effect.value.lineMap,
+          effect.value.onClickRef
+        );
+      }
+    }
+    if (tr.docChanged) {
+      return markers.map(tr.changes);
+    }
+    return markers;
+  },
+});
+
 const sinkGutterExtension = gutter({
   class: "cm-sink-gutter-col",
   markers: (view) => view.state.field(sinkGutterField),
+});
+
+const flowGutterExtension = gutter({
+  class: "cm-flow-gutter",
+  markers: (view) => view.state.field(flowGutterField),
 });
 
 function getLanguageExtension(filePath) {
@@ -568,7 +704,13 @@ function getLanguageExtension(filePath) {
   return [];
 }
 
-function createReadOnlyState(content, filePath, enableWrap) {
+function createReadOnlyState(
+  content,
+  filePath,
+  enableWrap,
+  enableFlowGutter,
+  ctrlClickHandlerRef
+) {
   return EditorState.create({
     doc: content ?? "",
     extensions: [
@@ -576,6 +718,7 @@ function createReadOnlyState(content, filePath, enableWrap) {
       oneDark,
       lineNumbers(),
       sinkGutterExtension,
+      flowGutterCompartment.of(enableFlowGutter ? flowGutterExtension : []),
       foldGutter(),
       drawSelection(),
       highlightActiveLine(),
@@ -587,9 +730,96 @@ function createReadOnlyState(content, filePath, enableWrap) {
       wrapCompartment.of(enableWrap ? EditorView.lineWrapping : []),
       lineHighlightField,
       sinkGutterField,
+      flowGutterField,
+      EditorView.domEventHandlers({
+        mousedown(event, view) {
+          if ((event.ctrlKey || event.metaKey) && event.button === 0) {
+            return Boolean(ctrlClickHandlerRef.current?.(event, view));
+          }
+          return false;
+        },
+      }),
       getLanguageExtension(filePath),
     ],
   });
+}
+
+function extractTokenAtPos(doc, pos) {
+  const line = doc.lineAt(pos);
+  const lineText = line.text;
+  const col = Math.max(0, Math.min(lineText.length, pos - line.from));
+
+  // 1. Check if cursor sits inside a quoted string literal on this line
+  const quoteRe = /(["'`])((?:\\.|(?!\1).)*)\1/g;
+  let match;
+  while ((match = quoteRe.exec(lineText)) !== null) {
+    const startCol = match.index;
+    const endCol = match.index + match[0].length;
+    if (col >= startCol && col <= endCol) {
+      return { type: "string", text: match[2], start: line.from + startCol, end: line.from + endCol };
+    }
+  }
+
+  // 2. Otherwise extract identifier token at cursor
+  let startCol = col;
+  let endCol = col;
+  if (startCol > 0 && !IDENT_CHAR_RE.test(lineText[startCol] || "")) {
+    if (IDENT_CHAR_RE.test(lineText[startCol - 1] || "")) {
+      startCol -= 1;
+      endCol = startCol;
+    }
+  }
+  while (startCol > 0 && IDENT_CHAR_RE.test(lineText[startCol - 1])) {
+    startCol -= 1;
+  }
+  while (endCol < lineText.length && IDENT_CHAR_RE.test(lineText[endCol])) {
+    endCol += 1;
+  }
+
+  if (endCol > startCol) {
+    return {
+      type: "ident",
+      text: lineText.slice(startCol, endCol),
+      start: line.from + startCol,
+      end: line.from + endCol,
+    };
+  }
+
+  return null;
+}
+
+function getUniqueFlowLocations(targets) {
+  const seen = new Set();
+  const unique = [];
+  for (const t of targets ?? []) {
+    const key = `${t.targetFile}::${t.targetLine}`;
+    if (!seen.has(key)) {
+      seen.add(key);
+      unique.push(t);
+    }
+  }
+  return unique;
+}
+
+function computeAnchoredPopoverStyle(anchor) {
+  const vw = typeof window !== "undefined" ? window.innerWidth : 1366;
+  const vh = typeof window !== "undefined" ? window.innerHeight : 768;
+  const flipUp = anchor.bottom > vh - POPOVER_FLIP_THRESHOLD_PX;
+  const left = Math.max(8, Math.min(anchor.left, vw - POPOVER_WIDTH_PX - 8));
+
+  if (flipUp) {
+    return {
+      left: `${Math.round(left)}px`,
+      bottom: `${Math.max(8, Math.round(vh - anchor.top + 6))}px`,
+      width: `${POPOVER_WIDTH_PX}px`,
+    };
+  }
+
+  return {
+    left: `${Math.round(left)}px`,
+    top: `${Math.max(8, Math.round(anchor.bottom + 6))}px`,
+    width: `${POPOVER_WIDTH_PX}px`,
+  };
 }
 
 function getFormattedModeLabel(normalizationMode) {
@@ -768,7 +998,13 @@ export default function CodeViewer() {
   const fileActionNotice = useWorkbenchStore((s) => s.fileActionNotice);
   const wordWrap = useWorkbenchStore((s) => s.wordWrap);
   const jumpTarget = useWorkbenchStore((s) => s.jumpTarget);
+  const jumpBackCount = useWorkbenchStore((s) => s.jumpBackStack.length);
+  const jumpForwardCount = useWorkbenchStore((s) => s.jumpForwardStack.length);
+
   const jumpToLocation = useWorkbenchStore((s) => s.jumpToLocation);
+  const navigateJumpBack = useWorkbenchStore((s) => s.navigateJumpBack);
+  const navigateJumpForward = useWorkbenchStore((s) => s.navigateJumpForward);
+  const fetchFileSymbols = useWorkbenchStore((s) => s.fetchFileSymbols);
   const setActiveViewMode = useWorkbenchStore((s) => s.setActiveViewMode);
   const toggleWordWrap = useWorkbenchStore((s) => s.toggleWordWrap);
   const normalizeActiveFile = useWorkbenchStore((s) => s.normalizeActiveFile);
@@ -781,13 +1017,23 @@ export default function CodeViewer() {
   const [dismissedLongLineBanner, setDismissedLongLineBanner] = useState(false);
   const [activeSinkIndex, setActiveSinkIndex] = useState(-1);
   const [wrapNotice, setWrapNotice] = useState(null);
+  const [navPopover, setNavPopover] = useState(null);
 
   const editorHostRef = useRef(null);
+  const popoverRef = useRef(null);
   const viewRef = useRef(null);
   const loadedDocRef = useRef({ file: null, viewMode: null });
   const lastScrolledNonceRef = useRef(null);
   const sinkStepCursorRef = useRef({ path: null, index: -1 });
   const wrapTimerRef = useRef(null);
+  const symbolIndexRef = useRef({
+    fileRef: null,
+    content: null,
+    result: null,
+    pending: null,
+  });
+  const onFlowGutterClickRef = useRef(null);
+  const onCtrlClickRef = useRef(null);
 
   const activeFile = useMemo(() => {
     if (!report || !activePath) return null;
@@ -797,6 +1043,131 @@ export default function CodeViewer() {
   const activeFindings = useMemo(() => {
     if (!report || !activeFile) return [];
     return report.findings.filter((f) => f.file === activeFile.path);
+  }, [report, activeFile]);
+
+  const fileFlowTargetsByLine = useMemo(() => {
+    const map = new Map();
+    if (!report || !activeFile || activeFile.isBinary) return map;
+
+    const targetPath = activeFile.path;
+    const seenByLine = new Map();
+
+    const addTarget = (lineNum, target) => {
+      const safeLine = Math.max(
+        1,
+        Number.isFinite(Number(lineNum)) ? Math.trunc(Number(lineNum)) : 1
+      );
+      if (!seenByLine.has(safeLine)) {
+        seenByLine.set(safeLine, new Set());
+        map.set(safeLine, []);
+      }
+      const dedupeKey = `${target.kind}|${target.direction}|${target.targetFile}|${target.targetLine}|${target.key}|${target.channel}`;
+      const seen = seenByLine.get(safeLine);
+      if (seen.has(dedupeKey)) return;
+      seen.add(dedupeKey);
+      map.get(safeLine).push(target);
+    };
+
+    for (const chain of report.flowChains ?? []) {
+      const h1 = chain.hop1;
+      const h2 = chain.hop2;
+      if (h1?.sender?.file === targetPath && h1?.receiver?.file) {
+        addTarget(h1.sender.line, {
+          kind: "chain",
+          risk: chain.risk,
+          channel: h1.channel,
+          key: h1.key,
+          targetFile: h1.receiver.file,
+          targetLine: h1.receiver.line || 1,
+          targetContext: h1.receiver.context || "UNKNOWN",
+          route: chain.route,
+          direction: "out",
+          api: h1.receiver.api || "",
+          endpointApi: h1.sender.api || "",
+        });
+      }
+      if (h1?.receiver?.file === targetPath && h1?.sender?.file) {
+        addTarget(h1.receiver.line, {
+          kind: "chain",
+          risk: chain.risk,
+          channel: h1.channel,
+          key: h1.key,
+          targetFile: h1.sender.file,
+          targetLine: h1.sender.line || 1,
+          targetContext: h1.sender.context || "UNKNOWN",
+          route: chain.route,
+          direction: "in",
+          api: h1.sender.api || "",
+          endpointApi: h1.receiver.api || "",
+        });
+      }
+      if (h2?.sender?.file === targetPath && h2?.receiver?.file) {
+        addTarget(h2.sender.line, {
+          kind: "chain",
+          risk: chain.risk,
+          channel: h2.channel,
+          key: h2.key,
+          targetFile: h2.receiver.file,
+          targetLine: h2.receiver.line || 1,
+          targetContext: h2.receiver.context || "UNKNOWN",
+          route: chain.route,
+          direction: "out",
+          api: h2.receiver.api || "",
+          endpointApi: h2.sender.api || "",
+        });
+      }
+      if (h2?.receiver?.file === targetPath && h2?.sender?.file) {
+        addTarget(h2.receiver.line, {
+          kind: "chain",
+          risk: chain.risk,
+          channel: h2.channel,
+          key: h2.key,
+          targetFile: h2.sender.file,
+          targetLine: h2.sender.line || 1,
+          targetContext: h2.sender.context || "UNKNOWN",
+          route: chain.route,
+          direction: "in",
+          api: h2.sender.api || "",
+          endpointApi: h2.receiver.api || "",
+        });
+      }
+    }
+
+    for (const flow of report.flows ?? []) {
+      const route = `${flow.sender?.context || "UNKNOWN"} -> ${flow.receiver?.context || "UNKNOWN"}`;
+      if (flow.sender?.file === targetPath && flow.receiver?.file) {
+        addTarget(flow.sender.line, {
+          kind: "flow",
+          risk: flow.risk,
+          channel: flow.channel,
+          key: flow.key,
+          targetFile: flow.receiver.file,
+          targetLine: flow.receiver.line || 1,
+          targetContext: flow.receiver.context || "UNKNOWN",
+          route,
+          direction: "out",
+          api: flow.receiver.api || "",
+          endpointApi: flow.sender.api || "",
+        });
+      }
+      if (flow.receiver?.file === targetPath && flow.sender?.file) {
+        addTarget(flow.receiver.line, {
+          kind: "flow",
+          risk: flow.risk,
+          channel: flow.channel,
+          key: flow.key,
+          targetFile: flow.sender.file,
+          targetLine: flow.sender.line || 1,
+          targetContext: flow.sender.context || "UNKNOWN",
+          route,
+          direction: "in",
+          api: flow.sender.api || "",
+          endpointApi: flow.receiver.api || "",
+        });
+      }
+    }
+
+    return map;
   }, [report, activeFile]);
 
   const sortedSinks = useMemo(() => {
@@ -883,6 +1254,12 @@ export default function CodeViewer() {
 
   const effectiveWordWrap = wordWrap && !ultraLongLine;
 
+  const showFlowGutter = Boolean(
+    showCodeEditor &&
+      effectiveViewMode === "canonical" &&
+      fileFlowTargetsByLine.size > 0
+  );
+
   const deobfSummary = useMemo(
     () => summarizeDeobfuscation(activeFile?.deobfuscationStats),
     [activeFile]
@@ -891,6 +1268,13 @@ export default function CodeViewer() {
   const isJs = Boolean(activeFile && JS_EXT_RE.test(activeFile.path));
   const isFormattableNonJs = Boolean(
     activeFile && FORMATTABLE_NON_JS_RE.test(activeFile.path)
+  );
+  const canIndexSymbols = Boolean(
+    showCodeEditor &&
+      effectiveViewMode === "canonical" &&
+      isJs &&
+      typeof activeFile?.content === "string" &&
+      activeFile.content.length <= SYMBOL_INDEX_LIMITS.MAX_BYTES
   );
   const isSkippedTier3Js = Boolean(
     isJs &&
@@ -921,6 +1305,12 @@ export default function CodeViewer() {
         activeFile.forceScanned)
   );
 
+  const getCurrentCursorLine = useCallback(() => {
+    const view = viewRef.current;
+    if (!view) return 1;
+    return view.state.doc.lineAt(view.state.selection.main.head).number;
+  }, []);
+
   const clearWrapNotice = () => {
     if (wrapTimerRef.current !== null) {
       clearTimeout(wrapTimerRef.current);
@@ -938,13 +1328,14 @@ export default function CodeViewer() {
     };
   }, []);
 
-  // Reset per-file drawer/copy/cursor state when switching files
+  // Reset per-file drawer/copy/cursor/popover state when switching files
   useEffect(() => {
     setCopiedFile(false);
     setSinksDrawerOpen(false);
     setSinkSeverityFilter("ALL");
     setDismissedLongLineBanner(false);
     setActiveSinkIndex(-1);
+    setNavPopover(null);
     sinkStepCursorRef.current = { path: activePath, index: -1 };
     clearWrapNotice();
   }, [activePath]);
@@ -959,7 +1350,235 @@ export default function CodeViewer() {
   useEffect(() => {
     setCopiedFile(false);
     setDismissedLongLineBanner(false);
+    setNavPopover(null);
   }, [effectiveViewMode]);
+
+  // Reset & gently pre-warm lazy symbol index on canonical JS open (<= 1.2 MB)
+  useEffect(() => {
+    symbolIndexRef.current = {
+      fileRef: activeFile,
+      content: activeFile?.content ?? null,
+      result: null,
+      pending: null,
+    };
+
+    if (!canIndexSymbols || !activeFile) return undefined;
+
+    const targetFile = activeFile;
+    let cancelled = false;
+
+    const promise = fetchFileSymbols(targetFile.path).then((result) => {
+      if (cancelled || symbolIndexRef.current.fileRef !== targetFile) return null;
+      symbolIndexRef.current.result = result;
+      symbolIndexRef.current.pending = null;
+      return result;
+    });
+    symbolIndexRef.current.pending = promise;
+
+    return () => {
+      cancelled = true;
+    };
+  }, [activeFile, canIndexSymbols, fetchFileSymbols]);
+
+  const ensureSymbolIndex = useCallback(async () => {
+    if (!canIndexSymbols || !activeFile) return null;
+    const cache = symbolIndexRef.current;
+    if (cache.fileRef === activeFile && cache.result) {
+      return cache.result;
+    }
+    if (cache.fileRef === activeFile && cache.pending) {
+      return cache.pending;
+    }
+
+    const targetFile = activeFile;
+    const promise = fetchFileSymbols(targetFile.path).then((result) => {
+      if (symbolIndexRef.current.fileRef !== targetFile) return null;
+      symbolIndexRef.current.result = result;
+      symbolIndexRef.current.pending = null;
+      return result;
+    });
+    symbolIndexRef.current = {
+      fileRef: targetFile,
+      content: targetFile.content ?? null,
+      result: null,
+      pending: promise,
+    };
+    return promise;
+  }, [canIndexSymbols, activeFile, fetchFileSymbols]);
+
+  const jumpFromEditor = useCallback(
+    (targetPath, targetLine) => {
+      if (!activeFile) return;
+      setNavPopover(null);
+      jumpToLocation(targetPath, targetLine, {
+        path: activeFile.path,
+        line: getCurrentCursorLine(),
+      });
+    },
+    [activeFile, getCurrentCursorLine, jumpToLocation]
+  );
+
+  const triggerFlowNavigation = useCallback(
+    (targets, anchor, titleLine) => {
+      if (!targets || targets.length === 0) return;
+      const unique = getUniqueFlowLocations(targets);
+      if (unique.length === 1) {
+        jumpFromEditor(unique[0].targetFile, unique[0].targetLine);
+        return;
+      }
+      setNavPopover({
+        mode: "flows",
+        title: `Cross-Context Links (L${titleLine})`,
+        anchor,
+        flows: targets,
+      });
+    },
+    [jumpFromEditor]
+  );
+
+  // Keep latest Flow Gutter click handler wired to ref
+  useEffect(() => {
+    onFlowGutterClickRef.current = (lineNum, anchor) => {
+      if (!activeFile || effectiveViewMode !== "canonical") return;
+      const targets = fileFlowTargetsByLine.get(lineNum) ?? [];
+      triggerFlowNavigation(targets, anchor, lineNum);
+    };
+  }, [activeFile, effectiveViewMode, fileFlowTargetsByLine, triggerFlowNavigation]);
+
+  // Keep latest unified token-first Ctrl+Click / Cmd+Click handler wired to ref
+  useEffect(() => {
+    const resolveAndNavigate = (symbolIndex, pos, lineNum, token, anchor) => {
+      if (!activeFile) return false;
+
+      const lineTargets = fileFlowTargetsByLine.get(lineNum) ?? [];
+      const symbolHit =
+        symbolIndex && symbolIndex.ok ? findSymbolAtOffset(symbolIndex, pos) : null;
+
+      // 1. Bridge API callee or matching non-wildcard message key -> Flow jump wins
+      const isBridgeCallee =
+        token?.type === "ident" && BRIDGE_API_CALLEES.has(token.text);
+      const isMatchingMessageKey =
+        token?.type === "string" &&
+        lineTargets.some((t) => t.key && t.key !== "*" && t.key === token.text);
+
+      if (lineTargets.length > 0 && (isBridgeCallee || isMatchingMessageKey)) {
+        triggerFlowNavigation(lineTargets, anchor, lineNum);
+        return true;
+      }
+
+      // 2. Local symbol AND custom message wrapper referencing `${def.name} ->` -> 2-section popover
+      if (symbolHit && lineTargets.length > 0) {
+        const wrapperPrefix = `${symbolHit.def.name} ->`;
+        const wrapperFlows = lineTargets.filter(
+          (t) => typeof t.endpointApi === "string" && t.endpointApi.includes(wrapperPrefix)
+        );
+        if (wrapperFlows.length > 0) {
+          setNavPopover({
+            mode: "wrapper",
+            title: `${symbolHit.def.name} (Wrapper + Cross-Context)`,
+            anchor,
+            symbolHit,
+            flows: wrapperFlows,
+          });
+          return true;
+        }
+      }
+
+      // 3. Local symbol Go-to-Definition / Find References
+      if (symbolHit) {
+        if (symbolHit.hitType === "ref") {
+          jumpFromEditor(activeFile.path, symbolHit.def.line);
+          return true;
+        }
+        setNavPopover({
+          mode: "refs",
+          title: `${symbolHit.def.name} (${symbolHit.def.kind})`,
+          anchor,
+          symbolHit,
+        });
+        return true;
+      }
+
+      // 4. Fallback: no local symbol matched, but line has flow targets
+      if (lineTargets.length > 0) {
+        triggerFlowNavigation(lineTargets, anchor, lineNum);
+        return true;
+      }
+
+      return false;
+    };
+
+    onCtrlClickRef.current = (event, view) => {
+      if (!activeFile || effectiveViewMode !== "canonical") return false;
+      const pos = view.posAtCoords({ x: event.clientX, y: event.clientY });
+      if (pos === null || pos === undefined) return false;
+
+      const lineNum = view.state.doc.lineAt(pos).number;
+      const token = extractTokenAtPos(view.state.doc, pos);
+      const coords = view.coordsAtPos(pos) || {
+        left: event.clientX,
+        top: event.clientY,
+        bottom: event.clientY + 18,
+      };
+      const anchor = {
+        left: coords.left,
+        top: coords.top,
+        bottom: coords.bottom,
+      };
+
+      const cached =
+        symbolIndexRef.current.fileRef === activeFile
+          ? symbolIndexRef.current.result
+          : null;
+
+      if (cached || !canIndexSymbols) {
+        const handled = resolveAndNavigate(cached, pos, lineNum, token, anchor);
+        if (handled) {
+          event.preventDefault();
+          return true;
+        }
+        return false;
+      }
+
+      // Lazy fetch if user Ctrl+Clicks before pre-warm completes
+      const targetFile = activeFile;
+      ensureSymbolIndex().then((result) => {
+        if (symbolIndexRef.current.fileRef !== targetFile) return;
+        resolveAndNavigate(result, pos, lineNum, token, anchor);
+      });
+      return false;
+    };
+  }, [
+    activeFile,
+    effectiveViewMode,
+    canIndexSymbols,
+    fileFlowTargetsByLine,
+    ensureSymbolIndex,
+    jumpFromEditor,
+    triggerFlowNavigation,
+  ]);
+
+  // Close popover on outside click or Escape
+  useEffect(() => {
+    if (!navPopover) return undefined;
+
+    const onPointerDown = (e) => {
+      if (popoverRef.current && popoverRef.current.contains(e.target)) return;
+      setNavPopover(null);
+    };
+    const onKeyDown = (e) => {
+      if (e.key === "Escape") {
+        setNavPopover(null);
+      }
+    };
+
+    window.addEventListener("mousedown", onPointerDown, true);
+    window.addEventListener("keydown", onKeyDown, true);
+    return () => {
+      window.removeEventListener("mousedown", onPointerDown, true);
+      window.removeEventListener("keydown", onKeyDown, true);
+    };
+  }, [navPopover]);
 
   // Step through currently filtered active file sinks (toolbar Prev/Next & `[` / `]`)
   const stepActiveSink = (delta) => {
@@ -1003,10 +1622,10 @@ export default function CodeViewer() {
 
     sinkStepCursorRef.current = { path: activeFile.path, index: nextIdx };
     setActiveSinkIndex(nextIdx);
-    jumpToLocation(activeFile.path, list[nextIdx].line);
+    jumpFromEditor(activeFile.path, list[nextIdx].line);
   };
 
-  // Listen for `[` / `]` sink-stepping and `Esc` close-overlay events from App.jsx
+  // Listen for `[` / `]`, `Esc`, and `Alt+Left` / `Alt+Right` jump history events from App.jsx
   useEffect(() => {
     const onStepSink = (e) => {
       const delta = e.detail?.delta === -1 ? -1 : 1;
@@ -1014,29 +1633,59 @@ export default function CodeViewer() {
     };
     const onCloseOverlays = () => {
       setSinksDrawerOpen(false);
+      setNavPopover(null);
+    };
+    const onJumpHistory = (e) => {
+      if (!activeFile) return;
+      const direction = e.detail?.direction;
+      if (direction === "back") {
+        if (e.detail) e.detail.handled = true;
+        setNavPopover(null);
+        navigateJumpBack(activeFile.path, getCurrentCursorLine());
+      } else if (direction === "forward") {
+        if (e.detail) e.detail.handled = true;
+        setNavPopover(null);
+        navigateJumpForward(activeFile.path, getCurrentCursorLine());
+      }
     };
 
     window.addEventListener("crx-wb:step-sink", onStepSink);
     window.addEventListener("crx-wb:close-overlays", onCloseOverlays);
+    window.addEventListener("charlotte:jump-history", onJumpHistory);
     return () => {
       window.removeEventListener("crx-wb:step-sink", onStepSink);
       window.removeEventListener("crx-wb:close-overlays", onCloseOverlays);
+      window.removeEventListener("charlotte:jump-history", onJumpHistory);
     };
-  }, [activeStepList, activeFile, jumpTarget, jumpToLocation]);
+  }, [
+    activeStepList,
+    activeFile,
+    jumpTarget,
+    jumpFromEditor,
+    navigateJumpBack,
+    navigateJumpForward,
+    getCurrentCursorLine,
+  ]);
 
   // Mount / destroy CodeMirror cleanly under React 19 StrictMode
   useEffect(() => {
     if (!showCodeEditor || !editorHostRef.current) return undefined;
 
     const view = new EditorView({
-      state: createReadOnlyState("", "", false),
+      state: createReadOnlyState("", "", false, false, onCtrlClickRef),
       parent: editorHostRef.current,
     });
     viewRef.current = view;
     loadedDocRef.current = { file: null, viewMode: null };
     lastScrolledNonceRef.current = null;
 
+    const onScroll = () => {
+      setNavPopover(null);
+    };
+    view.scrollDOM.addEventListener("scroll", onScroll, { passive: true });
+
     return () => {
+      view.scrollDOM.removeEventListener("scroll", onScroll);
       view.destroy();
       viewRef.current = null;
       loadedDocRef.current = { file: null, viewMode: null };
@@ -1044,7 +1693,7 @@ export default function CodeViewer() {
     };
   }, [showCodeEditor]);
 
-  // Synchronize document content, view mode, highlights, word-wrap compartment, and jump scrolling
+  // Synchronize document content, view mode, highlights, flow gutter, word-wrap, and jump scrolling
   useEffect(() => {
     const view = viewRef.current;
     if (!view || !showCodeEditor || !activeFile) return;
@@ -1057,7 +1706,9 @@ export default function CodeViewer() {
       const nextState = createReadOnlyState(
         displayedContent,
         activeFile.path,
-        effectiveWordWrap
+        effectiveWordWrap,
+        showFlowGutter,
+        onCtrlClickRef
       );
       view.setState(nextState);
       loadedDocRef.current = { file: activeFile, viewMode: effectiveViewMode };
@@ -1083,6 +1734,13 @@ export default function CodeViewer() {
       wrapCompartment.reconfigure(
         effectiveWordWrap ? EditorView.lineWrapping : []
       ),
+      flowGutterCompartment.reconfigure(
+        showFlowGutter ? flowGutterExtension : []
+      ),
+      setFlowGutterEffect.of({
+        lineMap: showFlowGutter ? fileFlowTargetsByLine : null,
+        onClickRef: onFlowGutterClickRef,
+      }),
       setHighlightsEffect.of(
         isRawMode
           ? { sinks: [], findings: [], jumpLine: null }
@@ -1114,6 +1772,8 @@ export default function CodeViewer() {
     displayedContent,
     effectiveViewMode,
     effectiveWordWrap,
+    showFlowGutter,
+    fileFlowTargetsByLine,
     jumpTarget,
   ]);
 
@@ -1143,255 +1803,288 @@ export default function CodeViewer() {
   }
 
   return (
-    <section className="flex min-h-0 flex-col bg-slate-950">
-      {/* Primary Editor Header Bar */}
-      <div className="flex shrink-0 flex-wrap items-center gap-1.5 border-b border-slate-800 bg-slate-900/90 px-3 py-1.5">
-        <span
-          className="min-w-0 flex-1 truncate font-mono text-xs font-medium text-slate-100"
-          title={activeFile.path}
-        >
-          {activeFile.path}
-        </span>
-
-        <span className="shrink-0 font-mono text-[10px] text-slate-400">
-          {activeFile.bytes < 1024
-            ? `${activeFile.bytes} B`
-            : `${(activeFile.bytes / 1024).toFixed(1)} KB`}
-        </span>
-
-        {!activeFile.isBinary && activeFile.parseMode !== "non-js" && (
-          <span
-            title={
-              activeFile.formatTier && activeFile.formatTier !== "non-js"
-                ? `Parse mode: ${activeFile.parseMode} (Tier ${activeFile.formatTier})`
-                : `Parse mode: ${activeFile.parseMode}`
-            }
-            className={
-              activeFile.parseMode === "strict"
-                ? "shrink-0 rounded border border-emerald-800/80 bg-emerald-950/70 px-1.5 py-0.5 font-mono text-[9px] font-bold text-emerald-300 uppercase"
-                : "shrink-0 rounded border border-amber-700/80 bg-amber-950/70 px-1.5 py-0.5 font-mono text-[9px] font-bold text-amber-300 uppercase"
-            }
-          >
-            {activeFile.parseMode}
-          </span>
-        )}
-
-        {deobfSummary && (
-          <span
-            title={deobfSummary.tooltip}
-            className="inline-flex shrink-0 items-center gap-1 rounded border border-violet-700/80 bg-violet-950/80 px-1.5 py-0.5 font-mono text-[9px] font-bold text-violet-200"
-          >
-            <Sparkles className="h-2.5 w-2.5" />
-            <span>Deobf {deobfSummary.total}</span>
-          </span>
-        )}
-
-        {(activeFile.contexts ?? [])
-          .filter((c) => c !== "UNKNOWN")
-          .map((ctx) => (
-            <span
-              key={ctx}
-              title={getContextTooltip(ctx)}
-              className="shrink-0 rounded border border-slate-700 bg-slate-800 px-1.5 py-0.5 font-mono text-[9px] font-bold text-sky-300"
-            >
-              {ctx}
-            </span>
-          ))}
-
-        {/* Compact Sinks Drawer Trigger Badge */}
-        {showCodeEditor && sortedSinks.length > 0 && (
-          <div className="inline-flex shrink-0 items-center overflow-hidden rounded border border-orange-800/90 bg-orange-950/70">
+    <section className="relative flex min-h-0 flex-col bg-slate-950">
+      {/* Clean 2-Row 1366px Editor Header */}
+      <div className="shrink-0 border-b border-slate-800 bg-slate-900/90">
+        {/* Row 1: Identity, Jump History & Execution Contexts */}
+        <div className="flex items-center gap-1.5 px-3 py-1.5">
+          <div className="inline-flex shrink-0 items-center overflow-hidden rounded border border-slate-700 bg-slate-950">
             <button
               type="button"
-              onClick={() => setSinksDrawerOpen((prev) => !prev)}
-              className={`inline-flex items-center gap-1 px-2 py-0.5 font-mono text-[10px] font-bold transition ${
-                sinksDrawerOpen
-                  ? "bg-orange-600 text-slate-950"
-                  : hasCriticalOrHighSink
-                    ? "text-orange-200 hover:bg-orange-900/70"
-                    : "text-amber-200 hover:bg-orange-900/70"
-              }`}
-              title="Toggle category-grouped Sinks drawer"
+              disabled={jumpBackCount === 0}
+              onClick={() => {
+                setNavPopover(null);
+                navigateJumpBack(activeFile.path, getCurrentCursorLine());
+              }}
+              title="Jump Back (Alt+Left)"
+              className="px-1.5 py-0.5 text-slate-300 transition hover:bg-slate-800 hover:text-white disabled:cursor-not-allowed disabled:opacity-35"
             >
-              <Flame className="h-3 w-3" />
-              <span>
-                Sinks:{" "}
-                {activeSinkIndex >= 0 && activeStepList.length > 0
-                  ? `${activeSinkIndex + 1}/${activeStepList.length}`
-                  : activeStepList.length}
+              <ArrowLeft className="h-3.5 w-3.5" />
+            </button>
+            <button
+              type="button"
+              disabled={jumpForwardCount === 0}
+              onClick={() => {
+                setNavPopover(null);
+                navigateJumpForward(activeFile.path, getCurrentCursorLine());
+              }}
+              title="Jump Forward (Alt+Right)"
+              className="border-l border-slate-700 px-1.5 py-0.5 text-slate-300 transition hover:bg-slate-800 hover:text-white disabled:cursor-not-allowed disabled:opacity-35"
+            >
+              <ArrowRight className="h-3.5 w-3.5" />
+            </button>
+          </div>
+
+          <span
+            className="min-w-0 flex-1 truncate font-mono text-xs font-medium text-slate-100"
+            title={activeFile.path}
+          >
+            {activeFile.path}
+          </span>
+
+          <span className="shrink-0 font-mono text-[10px] text-slate-400">
+            {activeFile.bytes < 1024
+              ? `${activeFile.bytes} B`
+              : `${(activeFile.bytes / 1024).toFixed(1)} KB`}
+          </span>
+
+          {!activeFile.isBinary && activeFile.parseMode !== "non-js" && (
+            <span
+              title={
+                activeFile.formatTier && activeFile.formatTier !== "non-js"
+                  ? `Parse mode: ${activeFile.parseMode} (Tier ${activeFile.formatTier})`
+                  : `Parse mode: ${activeFile.parseMode}`
+              }
+              className={
+                activeFile.parseMode === "strict"
+                  ? "shrink-0 rounded border border-emerald-800/80 bg-emerald-950/70 px-1.5 py-0.5 font-mono text-[9px] font-bold text-emerald-300 uppercase"
+                  : "shrink-0 rounded border border-amber-700/80 bg-amber-950/70 px-1.5 py-0.5 font-mono text-[9px] font-bold text-amber-300 uppercase"
+              }
+            >
+              {activeFile.parseMode}
+            </span>
+          )}
+
+          {deobfSummary && (
+            <span
+              title={deobfSummary.tooltip}
+              className="inline-flex shrink-0 items-center gap-1 rounded border border-violet-700/80 bg-violet-950/80 px-1.5 py-0.5 font-mono text-[9px] font-bold text-violet-200"
+            >
+              <Sparkles className="h-2.5 w-2.5" />
+              <span>Deobf {deobfSummary.total}</span>
+            </span>
+          )}
+
+          {(activeFile.contexts ?? [])
+            .filter((c) => c !== "UNKNOWN")
+            .map((ctx) => (
+              <span
+                key={ctx}
+                title={getContextTooltip(ctx)}
+                className="shrink-0 rounded border border-slate-700 bg-slate-800 px-1.5 py-0.5 font-mono text-[9px] font-bold text-sky-300"
+              >
+                {ctx}
               </span>
-              {wrapNotice && (
-                <span
-                  className={`rounded px-1 text-[9px] font-semibold ${
+            ))}
+        </div>
+
+        {/* Row 2: Editor Actions & Analysis Controls */}
+        {showCodeEditor && (
+          <div className="flex flex-wrap items-center gap-1.5 border-t border-slate-800/80 bg-slate-950/40 px-3 py-1">
+            {/* Compact Sinks Drawer Trigger Badge */}
+            {sortedSinks.length > 0 && (
+              <div className="inline-flex shrink-0 items-center overflow-hidden rounded border border-orange-800/90 bg-orange-950/70">
+                <button
+                  type="button"
+                  onClick={() => setSinksDrawerOpen((prev) => !prev)}
+                  className={`inline-flex items-center gap-1 px-2 py-0.5 font-mono text-[10px] font-bold transition ${
                     sinksDrawerOpen
-                      ? "bg-slate-950/25 text-slate-950"
-                      : "bg-amber-500/25 text-amber-200"
+                      ? "bg-orange-600 text-slate-950"
+                      : hasCriticalOrHighSink
+                        ? "text-orange-200 hover:bg-orange-900/70"
+                        : "text-amber-200 hover:bg-orange-900/70"
+                  }`}
+                  title="Toggle category-grouped Sinks drawer"
+                >
+                  <Flame className="h-3 w-3" />
+                  <span>
+                    Sinks:{" "}
+                    {activeSinkIndex >= 0 && activeStepList.length > 0
+                      ? `${activeSinkIndex + 1}/${activeStepList.length}`
+                      : activeStepList.length}
+                  </span>
+                  {wrapNotice && (
+                    <span
+                      className={`rounded px-1 text-[9px] font-semibold ${
+                        sinksDrawerOpen
+                          ? "bg-slate-950/25 text-slate-950"
+                          : "bg-amber-500/25 text-amber-200"
+                      }`}
+                    >
+                      {wrapNotice}
+                    </span>
+                  )}
+                  {sinksDrawerOpen ? (
+                    <ChevronUp className="h-3 w-3" />
+                  ) : (
+                    <ChevronDown className="h-3 w-3" />
+                  )}
+                </button>
+                <button
+                  type="button"
+                  onClick={() => stepActiveSink(-1)}
+                  className="border-l border-orange-800/80 px-1 py-0.5 text-orange-200 hover:bg-orange-900/80"
+                  title="Previous sink ([)"
+                >
+                  <ChevronLeft className="h-3 w-3" />
+                </button>
+                <button
+                  type="button"
+                  onClick={() => stepActiveSink(1)}
+                  className="border-l border-orange-800/80 px-1 py-0.5 text-orange-200 hover:bg-orange-900/80"
+                  title="Next sink (])"
+                >
+                  <ChevronRight className="h-3 w-3" />
+                </button>
+              </div>
+            )}
+
+            {/* Canonical Formatted vs Raw Original Toggle Pill */}
+            {hasRawAlternative && (
+              <div
+                className="inline-flex shrink-0 overflow-hidden rounded border border-slate-700 bg-slate-950 text-[10px] font-semibold"
+                role="group"
+                aria-label="Source view mode"
+              >
+                <button
+                  type="button"
+                  onClick={() => setActiveViewMode("canonical")}
+                  className={`px-2 py-0.5 transition ${
+                    effectiveViewMode === "canonical"
+                      ? "bg-sky-600 text-white"
+                      : "text-slate-400 hover:bg-slate-800 hover:text-slate-200"
                   }`}
                 >
-                  {wrapNotice}
-                </span>
-              )}
-              {sinksDrawerOpen ? (
-                <ChevronUp className="h-3 w-3" />
-              ) : (
-                <ChevronDown className="h-3 w-3" />
-              )}
-            </button>
-            <button
-              type="button"
-              onClick={() => stepActiveSink(-1)}
-              className="border-l border-orange-800/80 px-1 py-0.5 text-orange-200 hover:bg-orange-900/80"
-              title="Previous sink ([)"
-            >
-              <ChevronLeft className="h-3 w-3" />
-            </button>
-            <button
-              type="button"
-              onClick={() => stepActiveSink(1)}
-              className="border-l border-orange-800/80 px-1 py-0.5 text-orange-200 hover:bg-orange-900/80"
-              title="Next sink (])"
-            >
-              <ChevronRight className="h-3 w-3" />
-            </button>
+                  {getFormattedModeLabel(activeFile.normalizationMode)}
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setActiveViewMode("raw")}
+                  className={`border-l border-slate-700 px-2 py-0.5 transition ${
+                    effectiveViewMode === "raw"
+                      ? "bg-amber-600 text-slate-950"
+                      : "text-slate-400 hover:bg-slate-800 hover:text-slate-200"
+                  }`}
+                >
+                  Raw Original
+                </button>
+              </div>
+            )}
+
+            {/* On-Demand Action Buttons */}
+            {showForceScanBtn && (
+              <button
+                type="button"
+                disabled={isAnyFileBusy}
+                onClick={() => forceScanActiveFile(true)}
+                className="inline-flex shrink-0 items-center gap-1 rounded border border-amber-700 bg-amber-950/90 px-2 py-0.5 text-[11px] font-semibold text-amber-200 hover:bg-amber-900 disabled:cursor-not-allowed disabled:opacity-50"
+                title="Format if minified and run full Acorn AST scan on this skipped file"
+              >
+                {isActiveFileBusy ? (
+                  <Loader2 className="h-3 w-3 animate-spin" />
+                ) : (
+                  <ScanSearch className="h-3 w-3" />
+                )}
+                <span>{isActiveFileBusy ? "Scanning..." : "Force AST Scan"}</span>
+              </button>
+            )}
+
+            {showFormatTier2OrNonJsBtn && (
+              <button
+                type="button"
+                disabled={isAnyFileBusy}
+                onClick={() => normalizeActiveFile(isJs ? "light" : "auto")}
+                className="inline-flex shrink-0 items-center gap-1 rounded border border-sky-700 bg-sky-950/90 px-2 py-0.5 text-[11px] font-semibold text-sky-200 hover:bg-sky-900 disabled:cursor-not-allowed disabled:opacity-50"
+                title={
+                  isJs
+                    ? "Format large JS file with fast O(N) lexer formatter and re-index AST lines"
+                    : "Pretty-print this file"
+                }
+              >
+                {isActiveFileBusy ? (
+                  <Loader2 className="h-3 w-3 animate-spin" />
+                ) : (
+                  <Wand2 className="h-3 w-3" />
+                )}
+                <span>{isActiveFileBusy ? "Formatting..." : "Format File"}</span>
+              </button>
+            )}
+
+            {showDeepDeobfBtn && (
+              <button
+                type="button"
+                disabled={isAnyFileBusy}
+                onClick={() => normalizeActiveFile("deep-ast")}
+                className="inline-flex shrink-0 items-center gap-1 rounded border border-violet-700 bg-violet-950/90 px-2 py-0.5 text-[11px] font-semibold text-violet-200 hover:bg-violet-900 disabled:cursor-not-allowed disabled:opacity-50"
+                title="Run strict Acorn AST static deobfuscation (concats, escapes, atob, fromCharCode, props) + astring"
+              >
+                {isActiveFileBusy ? (
+                  <Loader2 className="h-3 w-3 animate-spin" />
+                ) : (
+                  <Sparkles className="h-3 w-3" />
+                )}
+                <span>{isActiveFileBusy ? "Deobfuscating..." : "Deep Deobf"}</span>
+              </button>
+            )}
+
+            <div className="ml-auto flex shrink-0 items-center gap-1.5">
+              <button
+                type="button"
+                onClick={toggleWordWrap}
+                title={
+                  ultraLongLine
+                    ? "Wrapping paused on ultra-long lines (>4,000 chars); format file first"
+                    : wordWrap
+                      ? "Disable line wrapping"
+                      : "Enable line wrapping"
+                }
+                className={`inline-flex shrink-0 items-center gap-1 rounded border px-2 py-0.5 text-[11px] font-medium transition ${
+                  effectiveWordWrap
+                    ? "border-sky-500 bg-sky-950 text-sky-200"
+                    : ultraLongLine && wordWrap
+                      ? "border-amber-800 bg-amber-950/50 text-amber-300"
+                      : "border-slate-700 bg-slate-800 text-slate-300 hover:bg-slate-700"
+                }`}
+              >
+                <WrapText className="h-3 w-3" />
+                <span>Wrap</span>
+              </button>
+
+              <button
+                type="button"
+                onClick={handleCopyFile}
+                className="inline-flex shrink-0 items-center gap-1 rounded border border-slate-700 bg-slate-800 px-2 py-0.5 text-[11px] font-medium text-slate-200 hover:bg-slate-700"
+                title={`Copy currently displayed ${effectiveViewMode === "raw" ? "raw" : "canonical"} file contents`}
+              >
+                {copiedFile ? (
+                  <Check className="h-3 w-3 text-emerald-400" />
+                ) : (
+                  <Copy className="h-3 w-3" />
+                )}
+                <span>{copiedFile ? "Copied" : "Copy File"}</span>
+              </button>
+
+              <button
+                type="button"
+                onClick={handleOpenSearch}
+                className="inline-flex shrink-0 items-center gap-1 rounded border border-slate-700 bg-slate-800 px-2 py-0.5 text-[11px] font-medium text-slate-200 hover:bg-slate-700"
+                title="Search inside file (Ctrl+F)"
+              >
+                <Search className="h-3 w-3" />
+                <span>Find</span>
+              </button>
+            </div>
           </div>
-        )}
-
-        {/* Canonical Formatted vs Raw Original Toggle Pill */}
-        {hasRawAlternative && (
-          <div
-            className="inline-flex shrink-0 overflow-hidden rounded border border-slate-700 bg-slate-950 text-[10px] font-semibold"
-            role="group"
-            aria-label="Source view mode"
-          >
-            <button
-              type="button"
-              onClick={() => setActiveViewMode("canonical")}
-              className={`px-2 py-0.5 transition ${
-                effectiveViewMode === "canonical"
-                  ? "bg-sky-600 text-white"
-                  : "text-slate-400 hover:bg-slate-800 hover:text-slate-200"
-              }`}
-            >
-              {getFormattedModeLabel(activeFile.normalizationMode)}
-            </button>
-            <button
-              type="button"
-              onClick={() => setActiveViewMode("raw")}
-              className={`border-l border-slate-700 px-2 py-0.5 transition ${
-                effectiveViewMode === "raw"
-                  ? "bg-amber-600 text-slate-950"
-                  : "text-slate-400 hover:bg-slate-800 hover:text-slate-200"
-              }`}
-            >
-              Raw Original
-            </button>
-          </div>
-        )}
-
-        {/* On-Demand Action Buttons */}
-        {showForceScanBtn && (
-          <button
-            type="button"
-            disabled={isAnyFileBusy}
-            onClick={() => forceScanActiveFile(true)}
-            className="inline-flex shrink-0 items-center gap-1 rounded border border-amber-700 bg-amber-950/90 px-2 py-1 text-[11px] font-semibold text-amber-200 hover:bg-amber-900 disabled:cursor-not-allowed disabled:opacity-50"
-            title="Format if minified and run full Acorn AST scan on this skipped file"
-          >
-            {isActiveFileBusy ? (
-              <Loader2 className="h-3 w-3 animate-spin" />
-            ) : (
-              <ScanSearch className="h-3 w-3" />
-            )}
-            <span>{isActiveFileBusy ? "Scanning..." : "Force AST Scan"}</span>
-          </button>
-        )}
-
-        {showFormatTier2OrNonJsBtn && (
-          <button
-            type="button"
-            disabled={isAnyFileBusy}
-            onClick={() => normalizeActiveFile(isJs ? "light" : "auto")}
-            className="inline-flex shrink-0 items-center gap-1 rounded border border-sky-700 bg-sky-950/90 px-2 py-1 text-[11px] font-semibold text-sky-200 hover:bg-sky-900 disabled:cursor-not-allowed disabled:opacity-50"
-            title={
-              isJs
-                ? "Format large JS file with fast O(N) lexer formatter and re-index AST lines"
-                : "Pretty-print this file"
-            }
-          >
-            {isActiveFileBusy ? (
-              <Loader2 className="h-3 w-3 animate-spin" />
-            ) : (
-              <Wand2 className="h-3 w-3" />
-            )}
-            <span>{isActiveFileBusy ? "Formatting..." : "Format File"}</span>
-          </button>
-        )}
-
-        {showDeepDeobfBtn && (
-          <button
-            type="button"
-            disabled={isAnyFileBusy}
-            onClick={() => normalizeActiveFile("deep-ast")}
-            className="inline-flex shrink-0 items-center gap-1 rounded border border-violet-700 bg-violet-950/90 px-2 py-1 text-[11px] font-semibold text-violet-200 hover:bg-violet-900 disabled:cursor-not-allowed disabled:opacity-50"
-            title="Run strict Acorn AST static deobfuscation (concats, escapes, atob, fromCharCode, props) + astring"
-          >
-            {isActiveFileBusy ? (
-              <Loader2 className="h-3 w-3 animate-spin" />
-            ) : (
-              <Sparkles className="h-3 w-3" />
-            )}
-            <span>{isActiveFileBusy ? "Deobfuscating..." : "Deep Deobfuscate (AST)"}</span>
-          </button>
-        )}
-
-        {showCodeEditor && (
-          <>
-            <button
-              type="button"
-              onClick={toggleWordWrap}
-              title={
-                ultraLongLine
-                  ? "Wrapping paused on ultra-long lines (>4,000 chars); format file first"
-                  : wordWrap
-                    ? "Disable line wrapping"
-                    : "Enable line wrapping"
-              }
-              className={`inline-flex shrink-0 items-center gap-1 rounded border px-2 py-1 text-[11px] font-medium transition ${
-                effectiveWordWrap
-                  ? "border-sky-500 bg-sky-950 text-sky-200"
-                  : ultraLongLine && wordWrap
-                    ? "border-amber-800 bg-amber-950/50 text-amber-300"
-                    : "border-slate-700 bg-slate-800 text-slate-300 hover:bg-slate-700"
-              }`}
-            >
-              <WrapText className="h-3 w-3" />
-              <span>Wrap</span>
-            </button>
-
-            <button
-              type="button"
-              onClick={handleCopyFile}
-              className="inline-flex shrink-0 items-center gap-1 rounded border border-slate-700 bg-slate-800 px-2 py-1 text-[11px] font-medium text-slate-200 hover:bg-slate-700"
-              title={`Copy currently displayed ${effectiveViewMode === "raw" ? "raw" : "canonical"} file contents`}
-            >
-              {copiedFile ? (
-                <Check className="h-3 w-3 text-emerald-400" />
-              ) : (
-                <Copy className="h-3 w-3" />
-              )}
-              <span>{copiedFile ? "Copied" : "Copy File"}</span>
-            </button>
-
-            <button
-              type="button"
-              onClick={handleOpenSearch}
-              className="inline-flex shrink-0 items-center gap-1 rounded border border-slate-700 bg-slate-800 px-2 py-1 text-[11px] font-medium text-slate-200 hover:bg-slate-700"
-              title="Search inside file (Ctrl+F)"
-            >
-              <Search className="h-3 w-3" />
-              <span>Find</span>
-            </button>
-          </>
         )}
       </div>
 
@@ -1480,7 +2173,7 @@ export default function CodeViewer() {
                                 setActiveSinkIndex(cursorIdx);
                                 clearWrapNotice();
                               }
-                              jumpToLocation(activeFile.path, sink.line);
+                              jumpFromEditor(activeFile.path, sink.line);
                             }}
                             className={`flex w-full items-center gap-2 rounded border px-2 py-1 text-left font-mono text-[11px] transition ${
                               isActiveSink
@@ -1590,7 +2283,7 @@ export default function CodeViewer() {
                 onClick={() => normalizeActiveFile("deep-ast")}
                 className="rounded bg-violet-600 px-2.5 py-0.5 text-[10px] font-bold text-white hover:bg-violet-500 disabled:cursor-not-allowed disabled:opacity-50"
               >
-                {isActiveFileBusy ? "Deobfuscating..." : "Deep Deobfuscate (AST)"}
+                {isActiveFileBusy ? "Deobfuscating..." : "Deep Deobf"}
               </button>
             ) : null}
 
@@ -1636,6 +2329,147 @@ export default function CodeViewer() {
         </div>
       ) : (
         <div ref={editorHostRef} className="min-h-0 flex-1 overflow-hidden" />
+      )}
+
+      {/* Anchored Symbol / Cross-Context Navigation Popover */}
+      {navPopover && (
+        <div
+          ref={popoverRef}
+          style={computeAnchoredPopoverStyle(navPopover.anchor)}
+          className="fixed z-50 overflow-hidden rounded-lg border border-slate-700 bg-slate-900 shadow-2xl"
+        >
+          <div className="flex items-center justify-between gap-2 border-b border-slate-800 bg-slate-950/80 px-2.5 py-1.5">
+            <span className="truncate font-mono text-[11px] font-semibold text-sky-300">
+              {navPopover.title}
+            </span>
+            <button
+              type="button"
+              onClick={() => setNavPopover(null)}
+              className="rounded p-0.5 text-slate-400 hover:bg-slate-800 hover:text-slate-100"
+              title="Close (Esc)"
+            >
+              <X className="h-3.5 w-3.5" />
+            </button>
+          </div>
+
+          <div className="max-h-60 overflow-auto p-1.5 text-xs">
+            {/* Local Definition Section (for wrapper 2-section popover) */}
+            {navPopover.mode === "wrapper" && navPopover.symbolHit && (
+              <div className="mb-2">
+                <div className="mb-1 px-1 text-[10px] font-semibold tracking-wider text-slate-400 uppercase">
+                  Local Definition
+                </div>
+                <button
+                  type="button"
+                  onClick={() =>
+                    jumpFromEditor(activeFile.path, navPopover.symbolHit.def.line)
+                  }
+                  className="flex w-full items-center gap-2 rounded border border-slate-800 bg-slate-950/70 px-2 py-1 text-left font-mono text-[11px] hover:border-sky-600 hover:bg-slate-800"
+                >
+                  <span className="w-11 shrink-0 font-bold text-sky-300">
+                    L{navPopover.symbolHit.def.line}
+                  </span>
+                  <span className="shrink-0 rounded border border-slate-700 bg-slate-800 px-1 text-[9px] text-slate-300">
+                    {navPopover.symbolHit.def.kind}
+                  </span>
+                  <span className="min-w-0 flex-1 truncate text-[10px] text-slate-300">
+                    {navPopover.symbolHit.def.snippet}
+                  </span>
+                </button>
+              </div>
+            )}
+
+            {/* References List (for Ctrl+Click on definition) */}
+            {navPopover.mode === "refs" && navPopover.symbolHit && (
+              <div>
+                {navPopover.symbolHit.refs.length === 0 ? (
+                  <div className="px-2 py-2 font-mono text-[11px] text-slate-400">
+                    Definition at L{navPopover.symbolHit.def.line} — 0 local references
+                  </div>
+                ) : (
+                  <>
+                    <div className="mb-1 px-1 text-[10px] font-semibold tracking-wider text-slate-400 uppercase">
+                      Local References ({navPopover.symbolHit.refs.length})
+                    </div>
+                    <div className="flex flex-col gap-1">
+                      {navPopover.symbolHit.refs.map((ref, idx) => (
+                        <button
+                          key={`${ref.start}-${idx}`}
+                          type="button"
+                          onClick={() => jumpFromEditor(activeFile.path, ref.line)}
+                          className="flex w-full items-center gap-1.5 rounded border border-slate-800 bg-slate-950/70 px-2 py-1 text-left font-mono text-[11px] hover:border-sky-600 hover:bg-slate-800"
+                        >
+                          <span className="w-11 shrink-0 font-bold text-sky-300">
+                            L{ref.line}
+                          </span>
+                          {ref.isWrite && (
+                            <span className="shrink-0 rounded border border-amber-700 bg-amber-950 px-1 text-[9px] font-bold text-amber-300">
+                              W
+                            </span>
+                          )}
+                          <span className="min-w-0 flex-1 truncate text-[10px] text-slate-300">
+                            {ref.snippet}
+                          </span>
+                        </button>
+                      ))}
+                    </div>
+                  </>
+                )}
+              </div>
+            )}
+
+            {/* Cross-Context Targets Section (flows or wrapper 2nd section) */}
+            {(navPopover.mode === "flows" || navPopover.mode === "wrapper") &&
+              Array.isArray(navPopover.flows) && (
+                <div>
+                  {navPopover.mode === "wrapper" && (
+                    <div className="mb-1 px-1 text-[10px] font-semibold tracking-wider text-slate-400 uppercase">
+                      Cross-Context Target(s) ({navPopover.flows.length})
+                    </div>
+                  )}
+                  <div className="flex flex-col gap-1">
+                    {navPopover.flows.map((flow, idx) => {
+                      const riskClass =
+                        RISK_BADGE_CLASSES[flow.risk] ||
+                        "border-slate-700 bg-slate-800 text-slate-200";
+                      return (
+                        <button
+                          key={`${flow.targetFile}-${flow.targetLine}-${idx}`}
+                          type="button"
+                          onClick={() =>
+                            jumpFromEditor(flow.targetFile, flow.targetLine)
+                          }
+                          className="flex w-full flex-col gap-0.5 rounded border border-slate-800 bg-slate-950/70 px-2 py-1.5 text-left hover:border-cyan-500/80 hover:bg-slate-800"
+                        >
+                          <div className="flex items-center gap-1.5">
+                            <span
+                              className={`shrink-0 rounded border px-1 py-0.2 font-mono text-[9px] font-bold ${riskClass}`}
+                            >
+                              {flow.kind === "chain" ? `2-HOP ${flow.risk}` : flow.risk}
+                            </span>
+                            <span className="truncate font-mono text-[11px] font-semibold text-slate-100">
+                              {flow.targetFile}:L{flow.targetLine}
+                            </span>
+                            <span className="ml-auto shrink-0 font-mono text-[9px] text-cyan-300">
+                              {flow.direction === "out" ? "→" : "←"} {flow.targetContext}
+                            </span>
+                          </div>
+                          <div className="flex items-center gap-1.5 font-mono text-[10px] text-slate-400">
+                            <span className="truncate">{flow.route}</span>
+                            {flow.key && (
+                              <span className="shrink-0 rounded bg-slate-800 px-1 text-[9px] text-slate-300">
+                                {flow.key}
+                              </span>
+                            )}
+                          </div>
+                        </button>
+                      );
+                    })}
+                  </div>
+                </div>
+              )}
+          </div>
+        </div>
       )}
     </section>
   );

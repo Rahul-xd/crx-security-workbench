@@ -6,12 +6,39 @@ import {
   rebuildDerivedPackageData,
 } from "../engine/runPipeline.js";
 import { searchCachedFiles } from "../engine/globalSearch.js";
+import { indexFileSymbols } from "../engine/symbolIndexer.js";
+
+const MAX_SYMBOL_CACHE_FILES = 3;
+const JS_SYMBOL_EXT_RE = /\.(js|mjs|cjs|jsx|ts|tsx)$/i;
 
 // Stateful worker cache for the active package (cleared on new load or CLOSE_PACKAGE)
 let packageCache = null;
+// 3-file LRU cache for lazy per-file symbol indexes
+const symbolIndexCache = new Map();
 
 function clearWorkerCache() {
   packageCache = null;
+  symbolIndexCache.clear();
+}
+
+function getCachedSymbolIndex(path) {
+  if (!symbolIndexCache.has(path)) return null;
+  const cached = symbolIndexCache.get(path);
+  symbolIndexCache.delete(path);
+  symbolIndexCache.set(path, cached);
+  return cached;
+}
+
+function setCachedSymbolIndex(path, result) {
+  if (symbolIndexCache.has(path)) {
+    symbolIndexCache.delete(path);
+  } else if (symbolIndexCache.size >= MAX_SYMBOL_CACHE_FILES) {
+    const oldestKey = symbolIndexCache.keys().next().value;
+    if (oldestKey !== undefined) {
+      symbolIndexCache.delete(oldestKey);
+    }
+  }
+  symbolIndexCache.set(path, result);
 }
 
 function applySingleFileMutationToCache(path, mutationResult) {
@@ -112,6 +139,7 @@ self.onmessage = async (event) => {
       }
 
       const mutationResult = normalizeAndRescanFile(fileObj, mode);
+      symbolIndexCache.delete(path);
       applySingleFileMutationToCache(path, mutationResult);
       const derived = rebuildDerivedPackageData(packageCache);
 
@@ -146,6 +174,7 @@ self.onmessage = async (event) => {
       }
 
       const mutationResult = forceScanFile(fileObj, { formatFirst });
+      symbolIndexCache.delete(path);
       applySingleFileMutationToCache(path, mutationResult);
       const derived = rebuildDerivedPackageData(packageCache);
 
@@ -208,5 +237,47 @@ self.onmessage = async (event) => {
         error: err instanceof Error ? err.message : String(err),
       });
     }
+    return;
+  }
+
+  if (msg.type === "INDEX_SYMBOLS") {
+    const { requestId, path } = msg;
+    try {
+      const fileObj = packageCache?.filesByPath.get(path);
+      if (
+        !fileObj ||
+        fileObj.isBinary ||
+        !JS_SYMBOL_EXT_RE.test(path) ||
+        typeof fileObj.content !== "string"
+      ) {
+        self.postMessage({
+          type: "SYMBOLS_INDEXED",
+          requestId,
+          path,
+          result: { ok: false, reason: "unsupported", defs: [], refs: [] },
+        });
+        return;
+      }
+
+      let result = getCachedSymbolIndex(path);
+      if (!result) {
+        result = indexFileSymbols(fileObj.content ?? "");
+        setCachedSymbolIndex(path, result);
+      }
+
+      self.postMessage({
+        type: "SYMBOLS_INDEXED",
+        requestId,
+        path,
+        result,
+      });
+    } catch (err) {
+      self.postMessage({
+        type: "ERROR",
+        requestId,
+        error: err instanceof Error ? err.message : String(err),
+      });
+    }
+    return;
   }
 };

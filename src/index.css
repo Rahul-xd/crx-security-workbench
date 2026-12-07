@@ -106,3 +106,48 @@ body,
 .cm-sink-dot-critical {
   background-color: #ef4444;
 }
+
+/* Clickable cross-context Flow Gutter (Phase 3C) */
+.cm-flow-gutter {
+  width: 18px;
+  min-width: 18px;
+}
+
+.cm-flow-gutter .cm-gutterElement {
+  padding: 0 !important;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+}
+
+.cm-flow-marker {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 16px;
+  height: 16px;
+  border: 0;
+  border-radius: 3px;
+  background: transparent;
+  color: #22d3ee;
+  font-size: 11px;
+  line-height: 1;
+  cursor: pointer;
+  transition: background-color 120ms ease, color 120ms ease, box-shadow 120ms ease;
+}
+
+.cm-flow-marker:hover {
+  background-color: rgba(34, 211, 238, 0.18);
+  color: #67e8f9;
+  box-shadow: 0 0 6px rgba(34, 211, 238, 0.45);
+}
+
+.cm-flow-marker-chain {
+  color: #e879f9;
+}
+
+.cm-flow-marker-chain:hover {
+  background-color: rgba(232, 121, 249, 0.2);
+  color: #f5d0fe;
+  box-shadow: 0 0 6px rgba(232, 121, 249, 0.5);
+}

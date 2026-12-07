@@ -7,8 +7,11 @@ import {
   rebuildDerivedPackageData,
 } from "../engine/runPipeline.js";
 import { searchCachedFiles } from "../engine/globalSearch.js";
+import { indexFileSymbols } from "../engine/symbolIndexer.js";
 
 const HANDSHAKE_TIMEOUT_MS = 1500;
+const MAX_SYMBOL_CACHE_FILES = 3;
+const JS_SYMBOL_EXT_RE = /\.(js|mjs|cjs|jsx|ts|tsx)$/i;
 
 let workerInstance = null;
 let workerStatus = "idle"; // "idle" | "ready" | "fallback"
@@ -17,9 +20,31 @@ const pendingRequests = new Map();
 
 // Mirrored stateful cache when running in file:// main-thread fallback mode
 let fallbackPackageCache = null;
+const fallbackSymbolCache = new Map();
 
 function clearFallbackCache() {
   fallbackPackageCache = null;
+  fallbackSymbolCache.clear();
+}
+
+function getFallbackCachedSymbolIndex(path) {
+  if (!fallbackSymbolCache.has(path)) return null;
+  const cached = fallbackSymbolCache.get(path);
+  fallbackSymbolCache.delete(path);
+  fallbackSymbolCache.set(path, cached);
+  return cached;
+}
+
+function setFallbackCachedSymbolIndex(path, result) {
+  if (fallbackSymbolCache.has(path)) {
+    fallbackSymbolCache.delete(path);
+  } else if (fallbackSymbolCache.size >= MAX_SYMBOL_CACHE_FILES) {
+    const oldestKey = fallbackSymbolCache.keys().next().value;
+    if (oldestKey !== undefined) {
+      fallbackSymbolCache.delete(oldestKey);
+    }
+  }
+  fallbackSymbolCache.set(path, result);
 }
 
 function applySingleFileMutationToFallbackCache(path, mutationResult) {
@@ -81,6 +106,11 @@ function attachWorkerListeners(worker) {
       pending.resolve(msg.report);
     } else if (msg.type === "SEARCH_RESULT") {
       pending.resolve(msg.result);
+    } else if (msg.type === "SYMBOLS_INDEXED") {
+      pending.resolve({
+        path: msg.path,
+        result: msg.result,
+      });
     } else if (msg.type === "FILE_UPDATED") {
       pending.resolve({
         path: msg.path,
@@ -194,6 +224,7 @@ export async function analyzePackage(arrayBuffer, options = {}) {
     };
   }
 
+  clearFallbackCache();
   const report = await runPipeline(arrayBuffer, {
     fileName,
     ignoreGlobs,
@@ -253,6 +284,7 @@ export async function analyzeFolder(entries, options = {}) {
     };
   }
 
+  clearFallbackCache();
   const report = await runPipeline(
     { kind: "folder", folderName, entries },
     {
@@ -311,6 +343,7 @@ export async function normalizeFileInPackage(path, options = {}) {
   }
 
   const mutationResult = normalizeAndRescanFile(fileObj, mode);
+  fallbackSymbolCache.delete(path);
   applySingleFileMutationToFallbackCache(path, mutationResult);
   const derived = rebuildDerivedPackageData(fallbackPackageCache);
 
@@ -365,6 +398,7 @@ export async function forceScanFileInPackage(path, options = {}) {
   }
 
   const mutationResult = forceScanFile(fileObj, { formatFirst });
+  fallbackSymbolCache.delete(path);
   applySingleFileMutationToFallbackCache(path, mutationResult);
   const derived = rebuildDerivedPackageData(fallbackPackageCache);
 
@@ -447,6 +481,70 @@ export async function searchFilesInPackage(options = {}) {
   });
 
   return {
+    result,
+    runtime: "main-thread-fallback",
+  };
+}
+
+/**
+ * Lazily indexes local JS symbol definitions and references for a single cached file
+ * via Worker RPC (with 3-file LRU), mirrored cleanly in file:// main-thread fallback mode.
+ */
+export async function indexFileSymbolsInPackage(path) {
+  if (!path || typeof path !== "string") {
+    return {
+      path: path ?? "",
+      result: { ok: false, reason: "unsupported", defs: [], refs: [] },
+      runtime: workerStatus === "ready" ? "worker" : "main-thread-fallback",
+    };
+  }
+
+  if (workerStatus === "ready" && workerInstance) {
+    const requestId = nextRequestId("symbols");
+    const payload = await new Promise((resolve, reject) => {
+      pendingRequests.set(requestId, {
+        resolve,
+        reject,
+        timeoutId: null,
+        onProgress: null,
+      });
+
+      workerInstance.postMessage({
+        type: "INDEX_SYMBOLS",
+        requestId,
+        path,
+      });
+    });
+
+    return {
+      path: payload.path,
+      result: payload.result,
+      runtime: "worker",
+    };
+  }
+
+  const fileObj = fallbackPackageCache?.filesByPath.get(path);
+  if (
+    !fileObj ||
+    fileObj.isBinary ||
+    !JS_SYMBOL_EXT_RE.test(path) ||
+    typeof fileObj.content !== "string"
+  ) {
+    return {
+      path,
+      result: { ok: false, reason: "unsupported", defs: [], refs: [] },
+      runtime: "main-thread-fallback",
+    };
+  }
+
+  let result = getFallbackCachedSymbolIndex(path);
+  if (!result) {
+    result = indexFileSymbols(fileObj.content ?? "");
+    setFallbackCachedSymbolIndex(path, result);
+  }
+
+  return {
+    path,
     result,
     runtime: "main-thread-fallback",
   };

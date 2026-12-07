@@ -470,6 +470,30 @@ export default function App() {
       const store = useWorkbenchStore.getState();
       if (!store.report) return;
 
+      // Alt+Left / Alt+Right -> Jump History Back/Forward (prevent Chrome browser navigation)
+      if (
+        e.altKey &&
+        !e.ctrlKey &&
+        !e.metaKey &&
+        !e.shiftKey &&
+        (e.key === "ArrowLeft" || e.key === "ArrowRight")
+      ) {
+        e.preventDefault();
+        const detail = {
+          direction: e.key === "ArrowLeft" ? "back" : "forward",
+          handled: false,
+        };
+        window.dispatchEvent(new CustomEvent("charlotte:jump-history", { detail }));
+        if (!detail.handled) {
+          if (detail.direction === "back") {
+            store.navigateJumpBack();
+          } else {
+            store.navigateJumpForward();
+          }
+        }
+        return;
+      }
+
       // Ctrl+Shift+F / Cmd+Shift+F -> open Global Search tab & focus input
       if ((e.ctrlKey || e.metaKey) && e.shiftKey && e.key.toLowerCase() === "f") {
         e.preventDefault();

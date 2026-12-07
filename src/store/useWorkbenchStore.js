@@ -6,6 +6,7 @@ import {
   normalizeFileInPackage,
   forceScanFileInPackage,
   searchFilesInPackage,
+  indexFileSymbolsInPackage,
 } from "../worker/workerClient.js";
 import {
   estimateSelectedTokens,
@@ -90,6 +91,28 @@ const EMPTY_TOKEN_STATS = {
 let activeRunCounter = 0;
 let searchRunCounter = 0;
 let jumpNonceCounter = 0;
+
+const MAX_JUMP_HISTORY = 50;
+
+function normalizeSafeLine(line) {
+  return Math.max(
+    1,
+    Number.isFinite(Number(line)) ? Math.trunc(Number(line)) : 1
+  );
+}
+
+function appendHistoryEntry(stack, path, line) {
+  if (!path) return stack;
+  const safeLine = normalizeSafeLine(line);
+  const last = stack[stack.length - 1];
+  if (last && last.path === path && last.line === safeLine) {
+    return stack;
+  }
+  const next = [...stack, { path, line: safeLine }];
+  return next.length > MAX_JUMP_HISTORY
+    ? next.slice(next.length - MAX_JUMP_HISTORY)
+    : next;
+}
 
 function clampNumber(value, min, max, fallback) {
   const num = Number(value);
@@ -351,6 +374,8 @@ export const useWorkbenchStore = create((set, get) => ({
   fileActionNotice: null,
   wordWrap: loadInitialWordWrap(),
   jumpTarget: null,
+  jumpBackStack: [],
+  jumpForwardStack: [],
   rightTab: "flows", // "flows" | "findings" | "urls" | "search"
   flowsThisFileOnly: false,
   fileFilter: "",
@@ -389,6 +414,8 @@ export const useWorkbenchStore = create((set, get) => ({
       globalSearchQuery: "",
       globalSearchResults: null,
       globalSearchError: null,
+      jumpBackStack: [],
+      jumpForwardStack: [],
       progress: {
         stage: "read",
         percent: 4,
@@ -434,6 +461,8 @@ export const useWorkbenchStore = create((set, get) => ({
         busyFilePath: null,
         fileActionNotice: null,
         jumpTarget: null,
+        jumpBackStack: [],
+        jumpForwardStack: [],
         rightTab: defaultTab,
         flowsThisFileOnly: false,
         fileFilter: "",
@@ -475,6 +504,8 @@ export const useWorkbenchStore = create((set, get) => ({
       globalSearchQuery: "",
       globalSearchResults: null,
       globalSearchError: null,
+      jumpBackStack: [],
+      jumpForwardStack: [],
       progress: {
         stage: "read",
         percent: 8,
@@ -517,6 +548,8 @@ export const useWorkbenchStore = create((set, get) => ({
         busyFilePath: null,
         fileActionNotice: null,
         jumpTarget: null,
+        jumpBackStack: [],
+        jumpForwardStack: [],
         rightTab: defaultTab,
         flowsThisFileOnly: false,
         fileFilter: "",
@@ -556,6 +589,8 @@ export const useWorkbenchStore = create((set, get) => ({
       busyFilePath: null,
       fileActionNotice: null,
       jumpTarget: null,
+      jumpBackStack: [],
+      jumpForwardStack: [],
       rightTab: "flows",
       flowsThisFileOnly: false,
       fileFilter: "",
@@ -659,28 +694,164 @@ export const useWorkbenchStore = create((set, get) => ({
     });
   },
 
-  jumpToLocation: (path, line) => {
-    const { report } = get();
+  pushJumpHistory: (fromPath, fromLine) => {
+    if (!fromPath) return;
+    const { jumpBackStack } = get();
+    const nextBack = appendHistoryEntry(jumpBackStack, fromPath, fromLine);
+    set({
+      jumpBackStack: nextBack,
+      jumpForwardStack: [],
+    });
+  },
+
+  navigateJumpBack: (currentPath, currentLine) => {
+    const { report, jumpBackStack, jumpForwardStack, activePath, jumpTarget } = get();
+    if (!report || jumpBackStack.length === 0) return;
+
+    const existingPaths = new Set(report.files.map((f) => f.path));
+    const nextBack = [...jumpBackStack];
+    let target = null;
+    while (nextBack.length > 0) {
+      const candidate = nextBack.pop();
+      if (candidate && existingPaths.has(candidate.path)) {
+        target = candidate;
+        break;
+      }
+    }
+
+    if (!target) {
+      set({ jumpBackStack: [] });
+      return;
+    }
+
+    const originPath = currentPath || activePath;
+    const originLine = normalizeSafeLine(
+      currentLine ?? (jumpTarget?.path === originPath ? jumpTarget.line : 1)
+    );
+    const shouldPushForward =
+      Boolean(originPath) &&
+      existingPaths.has(originPath) &&
+      (originPath !== target.path || originLine !== target.line);
+
+    const nextForward = shouldPushForward
+      ? appendHistoryEntry(jumpForwardStack, originPath, originLine)
+      : jumpForwardStack;
+
+    const nonce = ++jumpNonceCounter;
+    set({
+      jumpBackStack: nextBack,
+      jumpForwardStack: nextForward,
+      activePath: target.path,
+      activeViewMode: "canonical",
+      fileActionNotice: null,
+      jumpTarget: {
+        path: target.path,
+        line: target.line,
+        nonce,
+      },
+    });
+  },
+
+  navigateJumpForward: (currentPath, currentLine) => {
+    const { report, jumpBackStack, jumpForwardStack, activePath, jumpTarget } = get();
+    if (!report || jumpForwardStack.length === 0) return;
+
+    const existingPaths = new Set(report.files.map((f) => f.path));
+    const nextForward = [...jumpForwardStack];
+    let target = null;
+    while (nextForward.length > 0) {
+      const candidate = nextForward.pop();
+      if (candidate && existingPaths.has(candidate.path)) {
+        target = candidate;
+        break;
+      }
+    }
+
+    if (!target) {
+      set({ jumpForwardStack: [] });
+      return;
+    }
+
+    const originPath = currentPath || activePath;
+    const originLine = normalizeSafeLine(
+      currentLine ?? (jumpTarget?.path === originPath ? jumpTarget.line : 1)
+    );
+    const shouldPushBack =
+      Boolean(originPath) &&
+      existingPaths.has(originPath) &&
+      (originPath !== target.path || originLine !== target.line);
+
+    const nextBack = shouldPushBack
+      ? appendHistoryEntry(jumpBackStack, originPath, originLine)
+      : jumpBackStack;
+
+    const nonce = ++jumpNonceCounter;
+    set({
+      jumpBackStack: nextBack,
+      jumpForwardStack: nextForward,
+      activePath: target.path,
+      activeViewMode: "canonical",
+      fileActionNotice: null,
+      jumpTarget: {
+        path: target.path,
+        line: target.line,
+        nonce,
+      },
+    });
+  },
+
+  jumpToLocation: (path, line, origin = null) => {
+    const { report, activePath, jumpTarget, jumpBackStack, jumpForwardStack } = get();
     if (!report) return;
     const targetFile = report.files.find((f) => f.path === path);
     if (!targetFile) return;
 
-    const safeLine = Math.max(
-      1,
-      Number.isFinite(Number(line)) ? Math.trunc(Number(line)) : 1
-    );
+    const safeLine = normalizeSafeLine(line);
     const nonce = ++jumpNonceCounter;
+
+    const originPath = origin && origin.path ? origin.path : activePath;
+    const originLine =
+      origin && origin.path
+        ? normalizeSafeLine(origin.line)
+        : normalizeSafeLine(jumpTarget?.path === activePath ? jumpTarget.line : 1);
+
+    const shouldRecordOrigin =
+      Boolean(originPath) && (originPath !== path || originLine !== safeLine);
+
+    const nextBack = shouldRecordOrigin
+      ? appendHistoryEntry(jumpBackStack, originPath, originLine)
+      : jumpBackStack;
+    const nextForward = shouldRecordOrigin ? [] : jumpForwardStack;
 
     set({
       activePath: path,
       activeViewMode: "canonical",
       fileActionNotice: null,
+      jumpBackStack: nextBack,
+      jumpForwardStack: nextForward,
       jumpTarget: {
         path,
         line: safeLine,
         nonce,
       },
     });
+  },
+
+  fetchFileSymbols: async (path) => {
+    if (!path || !get().report) return null;
+    const pkgRunId = activeRunCounter;
+    try {
+      const response = await indexFileSymbolsInPackage(path);
+      if (pkgRunId !== activeRunCounter || !get().report) return null;
+      return response?.result ?? null;
+    } catch (err) {
+      if (pkgRunId === activeRunCounter && get().report) {
+        set({
+          error: `Symbol indexing failed: ${err instanceof Error ? err.message : String(err)}`,
+        });
+      }
+      return null;
+    }
   },
 
   normalizeActiveFile: async (mode = "auto") => {

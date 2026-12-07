@@ -20,6 +20,10 @@ import {
   exportChunkedGeminiXml,
   buildExportZipBytes,
 } from "../src/engine/xmlExporter.js";
+import {
+  indexFileSymbols,
+  findSymbolAtOffset,
+} from "../src/engine/symbolIndexer.js";
 
 function toArrayBuffer(u8) {
   return u8.buffer.slice(u8.byteOffset, u8.byteOffset + u8.byteLength);
@@ -916,5 +920,181 @@ describe("Phase 3B: context propagation, entrypoint override, and multi-hop flow
     expect(extracted).toContain("http://${...}");
     expect(extracted).toContain("http://${...}/path");
     expect(extracted.some((u) => u.includes("http://${...}http://"))).toBe(false);
+  });
+});
+
+describe("Phase 3C: symbolIndexer.js", () => {
+  it("indexes local variables & functions into clone-safe flat tables and resolves def/ref offsets via binary search", () => {
+    const code = [
+      'const apiToken = "secret";',
+      "function sendPayload(data) {",
+      "  return data + apiToken;",
+      "}",
+      "sendPayload(apiToken);",
+    ].join("\n");
+
+    const indexed = indexFileSymbols(code);
+    expect(indexed.ok).toBe(true);
+
+    // Must be 100% clone-safe for Worker postMessage (no circular ScopeManager/AST nodes)
+    expect(() => structuredClone(indexed)).not.toThrow();
+
+    const tokenDef = indexed.defs.find((d) => d.name === "apiToken");
+    const fnDef = indexed.defs.find((d) => d.name === "sendPayload");
+    const paramDef = indexed.defs.find((d) => d.name === "data");
+
+    expect(tokenDef).toBeDefined();
+    expect(tokenDef.kind).toBe("const");
+    expect(tokenDef.line).toBe(1);
+    expect(tokenDef.column).toBe(6);
+    expect(code.slice(tokenDef.start, tokenDef.end)).toBe("apiToken");
+
+    expect(fnDef).toBeDefined();
+    expect(fnDef.kind).toBe("function");
+    expect(fnDef.line).toBe(2);
+    expect(code.slice(fnDef.start, fnDef.end)).toBe("sendPayload");
+
+    expect(paramDef).toBeDefined();
+    expect(paramDef.kind).toBe("param");
+
+    // Binary-search hit on definition itself -> hitType: "def" + all 2 refs
+    const defLookup = findSymbolAtOffset(indexed, tokenDef.start + 2);
+    expect(defLookup).not.toBeNull();
+    expect(defLookup.hitType).toBe("def");
+    expect(defLookup.def.id).toBe(tokenDef.id);
+    expect(defLookup.refs).toHaveLength(2);
+    expect(defLookup.refs.map((r) => r.line)).toEqual([3, 5]);
+
+    // Binary-search hit on reference offset -> hitType: "ref" pointing to fnDef
+    const fnCallOffset = code.lastIndexOf("sendPayload");
+    const refLookup = findSymbolAtOffset(indexed, fnCallOffset + 1);
+    expect(refLookup).not.toBeNull();
+    expect(refLookup.hitType).toBe("ref");
+    expect(refLookup.def.id).toBe(fnDef.id);
+    expect(refLookup.refs).toHaveLength(1);
+    expect(refLookup.refs[0].line).toBe(5);
+  });
+
+  it("isolates shadowed minified variables (e, t, n) strictly within their own lexical scopes", () => {
+    const code = [
+      "function outer(e, t) {",
+      "  const n = e + t;",
+      "  function inner(e, t) {",
+      "    const n = e * t;",
+      "    return n;",
+      "  }",
+      "  return inner(n, t);",
+      "}",
+    ].join("\n");
+
+    const indexed = indexFileSymbols(code);
+    expect(indexed.ok).toBe(true);
+
+    const eDefs = indexed.defs.filter((d) => d.name === "e");
+    const tDefs = indexed.defs.filter((d) => d.name === "t");
+    const nDefs = indexed.defs.filter((d) => d.name === "n");
+    expect(eDefs).toHaveLength(2);
+    expect(tDefs).toHaveLength(2);
+    expect(nDefs).toHaveLength(2);
+
+    // Line 2 `e` must resolve to outer(e) on line 1, never inner(e) on line 3
+    const outerERefOffset = code.indexOf("e + t");
+    const innerERefOffset = code.indexOf("e * t");
+    const outerNRefOffset = code.indexOf("inner(n, t)") + "inner(".length;
+    const innerNRefOffset = code.indexOf("return n;") + "return ".length;
+
+    const outerELookup = findSymbolAtOffset(indexed, outerERefOffset);
+    const innerELookup = findSymbolAtOffset(indexed, innerERefOffset);
+    const outerNLookup = findSymbolAtOffset(indexed, outerNRefOffset);
+    const innerNLookup = findSymbolAtOffset(indexed, innerNRefOffset);
+
+    expect(outerELookup.def.line).toBe(1);
+    expect(innerELookup.def.line).toBe(3);
+    expect(outerELookup.def.id).not.toBe(innerELookup.def.id);
+
+    expect(outerNLookup.def.line).toBe(2);
+    expect(innerNLookup.def.line).toBe(4);
+    expect(outerNLookup.def.id).not.toBe(innerNLookup.def.id);
+    expect(outerNLookup.refs.map((r) => r.line)).toEqual([7]);
+    expect(innerNLookup.refs.map((r) => r.line)).toEqual([5]);
+  });
+
+  it("indexes destructured bindings and modern ES2023+ syntax cleanly", () => {
+    const code = [
+      "class Vault {",
+      "  #secret = 1;",
+      "  extract(payload, a, x) {",
+      "    const { token, user: u } = payload;",
+      "    const nested = a?.b?.c ?? x;",
+      "    return `${token}:${u}:${nested}:${this.#secret}`;",
+      "  }",
+      "}",
+    ].join("\n");
+
+    const indexed = indexFileSymbols(code);
+    expect(indexed.ok).toBe(true);
+
+    const tokenDef = indexed.defs.find((d) => d.name === "token");
+    const uDef = indexed.defs.find((d) => d.name === "u");
+    const aDef = indexed.defs.find((d) => d.name === "a");
+    const xDef = indexed.defs.find((d) => d.name === "x");
+
+    expect(tokenDef).toBeDefined();
+    expect(uDef).toBeDefined();
+    expect(aDef).toBeDefined();
+    expect(xDef).toBeDefined();
+
+    const uRefOffset = code.indexOf("${u}") + 2;
+    const uLookup = findSymbolAtOffset(indexed, uRefOffset);
+    expect(uLookup).not.toBeNull();
+    expect(uLookup.hitType).toBe("ref");
+    expect(uLookup.def.id).toBe(uDef.id);
+
+    const aRefOffset = code.indexOf("a?.b?.c");
+    const aLookup = findSymbolAtOffset(indexed, aRefOffset);
+    expect(aLookup).not.toBeNull();
+    expect(aLookup.def.id).toBe(aDef.id);
+  });
+
+  it("ignores unresolved browser/extension globals (chrome, window, console, document)", () => {
+    const code = [
+      'const localMsg = { type: "PING" };',
+      "chrome.runtime.sendMessage(localMsg);",
+      'window.postMessage(localMsg, "*");',
+      "console.log(document.title, localMsg);",
+    ].join("\n");
+
+    const indexed = indexFileSymbols(code);
+    expect(indexed.ok).toBe(true);
+
+    const allNames = new Set([
+      ...indexed.defs.map((d) => d.name),
+      ...indexed.refs.map((r) => r.name),
+    ]);
+
+    expect(allNames.has("localMsg")).toBe(true);
+    expect(allNames.has("chrome")).toBe(false);
+    expect(allNames.has("window")).toBe(false);
+    expect(allNames.has("console")).toBe(false);
+    expect(allNames.has("document")).toBe(false);
+  });
+
+  it("enforces strict-only parse and >1.2 MB size guards without crashing", () => {
+    const broken = indexFileSymbols("function broken( { const x = ;");
+    expect(broken).toEqual({
+      ok: false,
+      reason: "parse_failed",
+      defs: [],
+      refs: [],
+    });
+
+    const oversizedCode = "const a = 1;\n".repeat(100000); // ~1.3 MB
+    const oversized = indexFileSymbols(oversizedCode);
+    expect(oversized).toEqual({
+      ok: false,
+      reason: "exceeds_size_limit",
+      defs: [],
+      refs: [],
+    });
   });
 });
