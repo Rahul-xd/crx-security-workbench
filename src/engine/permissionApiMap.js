@@ -240,7 +240,7 @@ export function computePermissionUsageCounts(permissions, files, dnrSummary = nu
   // Scan core non-vendor/non-locale/non-meta JS files (plus any force-scanned JS files)
   const targetJsFiles = (files ?? []).filter((f) => {
     if (!f || f.isBinary || !f.content || !JS_EXT_RE.test(f.path)) return false;
-    if (f.forceScanned) return true;
+    if (f.forceScanned || f.isManifestEntrypoint) return true;
     return !f.isVendor && !f.isLocale && !f.isMeta && !f.isIgnoredByGlob;
   });
 

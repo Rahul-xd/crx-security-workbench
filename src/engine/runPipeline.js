@@ -4,6 +4,7 @@ import {
   auditManifest,
   auditDnrRulesets,
   propagateHtmlScriptContexts,
+  sortContextsByPrecedence,
 } from "./manifestAuditor.js";
 import {
   detectRepeatedChunkPaths,
@@ -27,6 +28,7 @@ export const FORMAT_TIER_LIMITS = {
   TIER_1A_CUMULATIVE_CAP: 1.5 * 1024 * 1024, // 1.5 MB total Tier-1A budget per package
   TIER_1B_MAX_BYTES: 1.2 * 1024 * 1024,      // 350 KB - 1.2 MB: fast lightFormatJs + single Acorn parse
   TIER_2_MAX_BYTES: 2.5 * 1024 * 1024,       // 1.2 MB - 2.5 MB: single-pass raw Acorn + on-demand format
+  TIER_2_SW_MAX_BYTES: 4 * 1024 * 1024,      // Selective 4 MB auto-AST cap for SW / manifest entrypoints
 };
 
 const JS_EXT_RE = /\.(js|mjs|cjs)$/i;
@@ -198,8 +200,10 @@ function applyDynamicContextsToFiles(dynamicContexts, fileByPath) {
     if (!target) continue;
 
     if (!target.contexts.includes(dyn.context)) {
-      target.contexts = target.contexts.filter((c) => c !== "UNKNOWN");
-      target.contexts.push(dyn.context);
+      target.contexts = sortContextsByPrecedence([
+        ...target.contexts.filter((c) => c !== "UNKNOWN"),
+        dyn.context,
+      ]);
       changedPaths.add(target.path);
     }
 
@@ -210,12 +214,17 @@ function applyDynamicContextsToFiles(dynamicContexts, fileByPath) {
       for (const [scriptPath, scriptCtxs] of extraMap.entries()) {
         const scriptFile = fileByPath.get(scriptPath);
         if (!scriptFile) continue;
+        let mutated = false;
+        const nextContexts = [...scriptFile.contexts];
         for (const ctx of scriptCtxs) {
-          if (!scriptFile.contexts.includes(ctx)) {
-            scriptFile.contexts = scriptFile.contexts.filter((c) => c !== "UNKNOWN");
-            scriptFile.contexts.push(ctx);
-            changedPaths.add(scriptFile.path);
+          if (!nextContexts.includes(ctx)) {
+            nextContexts.push(ctx);
+            mutated = true;
           }
+        }
+        if (mutated) {
+          scriptFile.contexts = sortContextsByPrecedence(nextContexts);
+          changedPaths.add(scriptFile.path);
         }
       }
     }
@@ -224,7 +233,10 @@ function applyDynamicContextsToFiles(dynamicContexts, fileByPath) {
   const updatedContextsByPath = [];
   for (const p of changedPaths) {
     const f = fileByPath.get(p);
-    if (f) updatedContextsByPath.push([p, [...f.contexts]]);
+    if (f) {
+      f.contexts = sortContextsByPrecedence(f.contexts);
+      updatedContextsByPath.push([p, [...f.contexts]]);
+    }
   }
   return updatedContextsByPath;
 }
@@ -238,11 +250,11 @@ function computeManifestEntrypointsStatus(rawEntrypoints, fileByPath) {
     const isSkipped =
       !f.forceScanned &&
       (f.isBinary ||
-        f.isVendor ||
-        f.isLocale ||
-        f.isMeta ||
-        f.isIgnoredByGlob ||
+        (!f.isManifestEntrypoint &&
+          (f.isVendor || f.isLocale || f.isMeta || f.isIgnoredByGlob)) ||
         f.parseMode === "skipped-size" ||
+        f.parseMode === "skipped-vendor" ||
+        f.parseMode === "skipped-noise" ||
         Boolean(f.skippedReason));
     return {
       ...ep,
@@ -268,7 +280,8 @@ function sortAndIdFindings(findings) {
 
 /**
  * Pure, UI-free v0.3 analysis pipeline with MV3 DNR auditing, permission usage counts,
- * and 4-tier JS formatting/normalization budgets.
+ * manifest-entrypoint vendor override, selective 4 MB SW/entrypoint AST ceiling,
+ * 4-tier JS formatting/normalization budgets, and 2-hop multi-hop flow stitching.
  */
 export async function runPipeline(input, options = {}) {
   const {
@@ -352,11 +365,12 @@ export async function runPipeline(input, options = {}) {
     }
   }
 
-  const { contextMap, findings: manifestFindings, manifestSummary } = auditManifest(
-    manifest,
-    unpacked.entries,
-    manifestFormattedText
-  );
+  const {
+    contextMap,
+    findings: manifestFindings,
+    manifestSummary,
+    manifestDeclaredPaths,
+  } = auditManifest(manifest, unpacked.entries, manifestFormattedText);
 
   const {
     findings: dnrFindings,
@@ -373,7 +387,8 @@ export async function runPipeline(input, options = {}) {
 
   const files = unpacked.entries.map((entry) => {
     const ctxSet = contextMap.get(entry.path);
-    const contexts = ctxSet && ctxSet.size > 0 ? [...ctxSet] : ["UNKNOWN"];
+    const contexts =
+      ctxSet && ctxSet.size > 0 ? sortContextsByPrecedence(ctxSet) : ["UNKNOWN"];
     const classification = classifyFile(entry, {
       repeatedChunkPaths,
       compiledGlobs,
@@ -383,6 +398,7 @@ export async function runPipeline(input, options = {}) {
     const isPreFormattedJson =
       (entry.path === "manifest.json" && manifestWasFormatted) ||
       dnrFormattedPaths.has(entry.path);
+    const isManifestEntrypoint = Boolean(manifestDeclaredPaths?.has(entry.path));
 
     const fileObj = {
       path: entry.path,
@@ -395,6 +411,7 @@ export async function runPipeline(input, options = {}) {
       rawContent: entry.rawContent ?? null,
       skippedReason: entry.skippedReason,
       contexts,
+      isManifestEntrypoint,
       parseMode: entry.isBinary ? "binary" : "non-js",
       formatTier: entry.isBinary ? "binary" : isJs ? "3" : "non-js",
       normalizationMode: isPreFormattedJson ? "json-pretty" : "none",
@@ -403,6 +420,8 @@ export async function runPipeline(input, options = {}) {
       forceScanned: false,
       sinks: [],
       ...classification,
+      hasTrojanApi: isManifestEntrypoint ? false : classification.hasTrojanApi,
+      trojanMatches: isManifestEntrypoint ? [] : classification.trojanMatches,
       priorityGroup: "noise_assets",
     };
 
@@ -432,7 +451,7 @@ export async function runPipeline(input, options = {}) {
       continue;
     }
 
-    if (file.hasTrojanApi) {
+    if (file.hasTrojanApi && !file.isManifestEntrypoint) {
       findings.push({
         severity: "HIGH",
         ruleId: "TROJAN_VENDOR_API",
@@ -501,24 +520,34 @@ export async function runPipeline(input, options = {}) {
     const pct = 32 + Math.round(((i + 1) / Math.max(jsFiles.length, 1)) * 54);
     reportProgress(onProgress, "analyze", pct, `Analyzing ${file.path}...`);
 
-    if (file.isVendor || file.isLocale || file.isMeta || file.isIgnoredByGlob) {
+    if (
+      !file.isManifestEntrypoint &&
+      (file.isVendor || file.isLocale || file.isMeta || file.isIgnoredByGlob)
+    ) {
       file.formatTier = "3";
       file.parseMode = file.isVendor ? "skipped-vendor" : "skipped-noise";
       file.normalizationMode = "none";
       continue;
     }
 
-    if (file.bytes > FORMAT_TIER_LIMITS.TIER_2_MAX_BYTES || file.skippedReason) {
+    const isElevatedEntrypoint =
+      file.contexts.includes("SW") || file.isManifestEntrypoint;
+    const maxAutoAstBytes = isElevatedEntrypoint
+      ? FORMAT_TIER_LIMITS.TIER_2_SW_MAX_BYTES
+      : FORMAT_TIER_LIMITS.TIER_2_MAX_BYTES;
+
+    if (file.bytes > maxAutoAstBytes || file.skippedReason) {
       file.formatTier = "3";
       file.parseMode = "skipped-size";
       file.normalizationMode = "none";
+      const limitLabel = isElevatedEntrypoint ? "4 MB" : "2.5 MB";
       findings.push({
         severity: "LOW",
         ruleId: "JS_SKIPPED_OVERSIZED",
         file: file.path,
         line: 1,
         context: file.contexts[0] ?? "UNKNOWN",
-        message: `Skipped automatic AST scan because file exceeds 2.5 MB (${(file.bytes / 1024 / 1024).toFixed(2)} MB).`,
+        message: `Skipped automatic AST scan because file exceeds ${limitLabel} (${(file.bytes / 1024 / 1024).toFixed(2)} MB).`,
       });
       continue;
     }
@@ -579,6 +608,10 @@ export async function runPipeline(input, options = {}) {
 
   applyDynamicContextsToFiles(allDynamicContexts, fileByPath);
 
+  for (const file of files) {
+    file.contexts = sortContextsByPrecedence(file.contexts);
+  }
+
   const primaryContextByPath = new Map(
     files.map((f) => [f.path, f.contexts[0] ?? "UNKNOWN"])
   );
@@ -610,8 +643,8 @@ export async function runPipeline(input, options = {}) {
   ];
   const permissionUsage = computePermissionUsageCounts(allDeclaredPerms, files, dnrSummary);
 
-  reportProgress(onProgress, "link", 93, "Linking cross-context flows and ranking risks...");
-  const { flows, omittedWildcardFlows } = linkCrossContextFlowsWithStats(endpoints);
+  reportProgress(onProgress, "link", 93, "Linking cross-context flows and multi-hop chains...");
+  const { flows, flowChains, omittedWildcardFlows } = linkCrossContextFlowsWithStats(endpoints);
   const normalizedFindings = sortAndIdFindings(findings);
   const durationMs = Math.round(performance.now() - start);
   const stats = computeStatsFromFiles(
@@ -643,6 +676,7 @@ export async function runPipeline(input, options = {}) {
     files,
     endpoints,
     flows,
+    flowChains,
     findings: normalizedFindings,
     urls,
     cssUrls,
@@ -880,7 +914,7 @@ export function forceScanFile(fileObj, options = {}) {
 }
 
 /**
- * Recomputes package-wide flows, findings, urls, cssUrls, permissionUsage,
+ * Recomputes package-wide flows, flowChains, findings, urls, cssUrls, permissionUsage,
  * manifestEntrypoints, and stats directly from the stateful cache.
  */
 export function rebuildDerivedPackageData(cache) {
@@ -895,6 +929,10 @@ export function rebuildDerivedPackageData(cache) {
       ? applyDynamicContextsToFiles(cache.pendingDynamicContexts, cache.filesByPath)
       : [];
   cache.pendingDynamicContexts = [];
+
+  for (const file of files) {
+    file.contexts = sortContextsByPrecedence(file.contexts);
+  }
 
   const primaryContextByPath = new Map(
     files.map((f) => [f.path, f.contexts[0] ?? "UNKNOWN"])
@@ -934,7 +972,7 @@ export function rebuildDerivedPackageData(cache) {
     }
   }
 
-  const { flows, omittedWildcardFlows } = linkCrossContextFlowsWithStats(endpoints);
+  const { flows, flowChains, omittedWildcardFlows } = linkCrossContextFlowsWithStats(endpoints);
   const findings = sortAndIdFindings(combinedFindings);
   const manifestEntrypoints = computeManifestEntrypointsStatus(
     cache.metadata?.manifestEntrypoints,
@@ -971,6 +1009,7 @@ export function rebuildDerivedPackageData(cache) {
     updatedContextsByPath,
     endpoints,
     flows,
+    flowChains,
     findings,
     urls,
     cssUrls,

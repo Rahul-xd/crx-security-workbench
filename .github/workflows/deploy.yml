@@ -30,6 +30,9 @@ jobs:
       - name: Install dependencies
         run: npm ci
 
+      - name: Run engine security tests
+        run: npm test
+
       - name: Build primary HTTPS PWA
         env:
           VITE_BASE_PATH: /${{ github.event.repository.name }}/

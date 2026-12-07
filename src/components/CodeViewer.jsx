@@ -59,6 +59,7 @@ import {
 } from "lucide-react";
 import { hasUltraLongLine } from "../engine/astNormalizer.js";
 import { useWorkbenchStore } from "../store/useWorkbenchStore.js";
+import { getContextTooltip } from "../utils/contextMeta.js";
 
 const JS_EXT_RE = /\.(js|mjs|cjs)$/i;
 const FORMATTABLE_NON_JS_RE = /\.(json|html?|css)$/i;
@@ -778,12 +779,15 @@ export default function CodeViewer() {
   const [sinksDrawerOpen, setSinksDrawerOpen] = useState(false);
   const [sinkSeverityFilter, setSinkSeverityFilter] = useState("ALL");
   const [dismissedLongLineBanner, setDismissedLongLineBanner] = useState(false);
+  const [activeSinkIndex, setActiveSinkIndex] = useState(-1);
+  const [wrapNotice, setWrapNotice] = useState(null);
 
   const editorHostRef = useRef(null);
   const viewRef = useRef(null);
   const loadedDocRef = useRef({ file: null, viewMode: null });
   const lastScrolledNonceRef = useRef(null);
   const sinkStepCursorRef = useRef({ path: null, index: -1 });
+  const wrapTimerRef = useRef(null);
 
   const activeFile = useMemo(() => {
     if (!report || !activePath) return null;
@@ -808,6 +812,8 @@ export default function CodeViewer() {
     () => sortedSinks.filter((s) => matchesSinkSeverity(s, sinkSeverityFilter)),
     [sortedSinks, sinkSeverityFilter]
   );
+
+  const activeStepList = sinkSeverityFilter === "ALL" ? sortedSinks : filteredSinks;
 
   const groupedSinks = useMemo(() => {
     const map = new Map();
@@ -915,43 +921,88 @@ export default function CodeViewer() {
         activeFile.forceScanned)
   );
 
+  const clearWrapNotice = () => {
+    if (wrapTimerRef.current !== null) {
+      clearTimeout(wrapTimerRef.current);
+      wrapTimerRef.current = null;
+    }
+    setWrapNotice(null);
+  };
+
+  useEffect(() => {
+    return () => {
+      if (wrapTimerRef.current !== null) {
+        clearTimeout(wrapTimerRef.current);
+        wrapTimerRef.current = null;
+      }
+    };
+  }, []);
+
   // Reset per-file drawer/copy/cursor state when switching files
   useEffect(() => {
     setCopiedFile(false);
     setSinksDrawerOpen(false);
     setSinkSeverityFilter("ALL");
     setDismissedLongLineBanner(false);
+    setActiveSinkIndex(-1);
     sinkStepCursorRef.current = { path: activePath, index: -1 };
+    clearWrapNotice();
   }, [activePath]);
+
+  // Reset sink traversal cursor when severity filter changes
+  useEffect(() => {
+    setActiveSinkIndex(-1);
+    sinkStepCursorRef.current = { path: activePath, index: -1 };
+    clearWrapNotice();
+  }, [sinkSeverityFilter]);
 
   useEffect(() => {
     setCopiedFile(false);
     setDismissedLongLineBanner(false);
   }, [effectiveViewMode]);
 
-  // Step through active file sinks (wired to drawer Prev/Next buttons and `[` / `]` shortcuts)
+  // Step through currently filtered active file sinks (toolbar Prev/Next & `[` / `]`)
   const stepActiveSink = (delta) => {
-    if (!activeFile || sortedSinks.length === 0) return;
+    if (!activeFile || activeStepList.length === 0) return;
 
-    const list = filteredSinks.length > 0 ? filteredSinks : sortedSinks;
+    const list = activeStepList;
     const len = list.length;
-    let currentIdx =
+    let prevIdx =
       sinkStepCursorRef.current.path === activeFile.path
         ? sinkStepCursorRef.current.index
         : -1;
 
-    if (currentIdx === -1 && jumpTarget && jumpTarget.path === activeFile.path) {
-      currentIdx = list.findIndex((s) => s.line === jumpTarget.line);
+    if (prevIdx === -1 && jumpTarget && jumpTarget.path === activeFile.path) {
+      prevIdx = list.findIndex((s) => s.line === jumpTarget.line);
     }
 
     let nextIdx;
-    if (currentIdx < 0 || currentIdx >= len) {
+    if (prevIdx < 0 || prevIdx >= len) {
       nextIdx = delta >= 0 ? 0 : len - 1;
     } else {
-      nextIdx = (currentIdx + delta + len) % len;
+      nextIdx = (prevIdx + delta + len) % len;
+    }
+
+    const wrapped =
+      len > 1 &&
+      ((delta >= 0 && prevIdx === len - 1 && nextIdx === 0) ||
+        (delta < 0 && prevIdx === 0 && nextIdx === len - 1));
+
+    if (wrapped) {
+      if (wrapTimerRef.current !== null) {
+        clearTimeout(wrapTimerRef.current);
+      }
+      setWrapNotice("Wrapped");
+      wrapTimerRef.current = setTimeout(() => {
+        wrapTimerRef.current = null;
+        setWrapNotice(null);
+      }, 1200);
+    } else {
+      clearWrapNotice();
     }
 
     sinkStepCursorRef.current = { path: activeFile.path, index: nextIdx };
+    setActiveSinkIndex(nextIdx);
     jumpToLocation(activeFile.path, list[nextIdx].line);
   };
 
@@ -971,7 +1022,7 @@ export default function CodeViewer() {
       window.removeEventListener("crx-wb:step-sink", onStepSink);
       window.removeEventListener("crx-wb:close-overlays", onCloseOverlays);
     };
-  });
+  }, [activeStepList, activeFile, jumpTarget, jumpToLocation]);
 
   // Mount / destroy CodeMirror cleanly under React 19 StrictMode
   useEffect(() => {
@@ -1140,6 +1191,7 @@ export default function CodeViewer() {
           .map((ctx) => (
             <span
               key={ctx}
+              title={getContextTooltip(ctx)}
               className="shrink-0 rounded border border-slate-700 bg-slate-800 px-1.5 py-0.5 font-mono text-[9px] font-bold text-sky-300"
             >
               {ctx}
@@ -1162,7 +1214,23 @@ export default function CodeViewer() {
               title="Toggle category-grouped Sinks drawer"
             >
               <Flame className="h-3 w-3" />
-              <span>Sinks: {sortedSinks.length}</span>
+              <span>
+                Sinks:{" "}
+                {activeSinkIndex >= 0 && activeStepList.length > 0
+                  ? `${activeSinkIndex + 1}/${activeStepList.length}`
+                  : activeStepList.length}
+              </span>
+              {wrapNotice && (
+                <span
+                  className={`rounded px-1 text-[9px] font-semibold ${
+                    sinksDrawerOpen
+                      ? "bg-slate-950/25 text-slate-950"
+                      : "bg-amber-500/25 text-amber-200"
+                  }`}
+                >
+                  {wrapNotice}
+                </span>
+              )}
               {sinksDrawerOpen ? (
                 <ChevronUp className="h-3 w-3" />
               ) : (
@@ -1348,7 +1416,12 @@ export default function CodeViewer() {
               ))}
             </div>
 
-            <div className="flex items-center gap-1.5 text-[10px] text-slate-400">
+            <div className="flex items-center gap-2 text-[10px] text-slate-400">
+              <span className="font-mono font-semibold text-sky-300">
+                {activeSinkIndex >= 0 && activeStepList.length > 0
+                  ? `${activeSinkIndex + 1} / ${activeStepList.length}`
+                  : `0 / ${activeStepList.length}`}
+              </span>
               <span className="font-mono">Step: [ / ]</span>
               <button
                 type="button"
@@ -1390,35 +1463,45 @@ export default function CodeViewer() {
                     </div>
 
                     <div className="grid grid-cols-1 gap-1">
-                      {items.map((sink, idx) => (
-                        <button
-                          key={`${category}-${sink.line}-${sink.column}-${idx}`}
-                          type="button"
-                          onClick={() => {
-                            const cursorIdx = filteredSinks.indexOf(sink);
-                            if (cursorIdx !== -1) {
-                              sinkStepCursorRef.current = {
-                                path: activeFile.path,
-                                index: cursorIdx,
-                              };
-                            }
-                            jumpToLocation(activeFile.path, sink.line);
-                          }}
-                          className={`flex w-full items-center gap-2 rounded border bg-slate-950/70 px-2 py-1 text-left font-mono text-[11px] transition ${meta.row}`}
-                        >
-                          <span className="w-12 shrink-0 font-bold text-orange-300">
-                            L{sink.line}
-                          </span>
-                          <span className="shrink-0 font-semibold text-slate-100">
-                            {sink.label}
-                          </span>
-                          {sink.snippet && (
-                            <span className="min-w-0 flex-1 truncate text-[10px] text-slate-400">
-                              {sink.snippet}
+                      {items.map((sink, idx) => {
+                        const cursorIdx = activeStepList.indexOf(sink);
+                        const isActiveSink =
+                          cursorIdx !== -1 && cursorIdx === activeSinkIndex;
+                        return (
+                          <button
+                            key={`${category}-${sink.line}-${sink.column}-${idx}`}
+                            type="button"
+                            onClick={() => {
+                              if (cursorIdx !== -1) {
+                                sinkStepCursorRef.current = {
+                                  path: activeFile.path,
+                                  index: cursorIdx,
+                                };
+                                setActiveSinkIndex(cursorIdx);
+                                clearWrapNotice();
+                              }
+                              jumpToLocation(activeFile.path, sink.line);
+                            }}
+                            className={`flex w-full items-center gap-2 rounded border px-2 py-1 text-left font-mono text-[11px] transition ${
+                              isActiveSink
+                                ? "border-sky-500 bg-sky-950/60 ring-1 ring-sky-500/40"
+                                : `bg-slate-950/70 ${meta.row}`
+                            }`}
+                          >
+                            <span className="w-12 shrink-0 font-bold text-orange-300">
+                              L{sink.line}
                             </span>
-                          )}
-                        </button>
-                      ))}
+                            <span className="shrink-0 font-semibold text-slate-100">
+                              {sink.label}
+                            </span>
+                            {sink.snippet && (
+                              <span className="min-w-0 flex-1 truncate text-[10px] text-slate-400">
+                                {sink.snippet}
+                              </span>
+                            )}
+                          </button>
+                        );
+                      })}
                     </div>
                   </div>
                 );

@@ -88,6 +88,7 @@ function attachWorkerListeners(worker) {
         updatedContextsByPath: msg.updatedContextsByPath ?? [],
         endpoints: msg.endpoints,
         flows: msg.flows,
+        flowChains: msg.flowChains ?? [],
         findings: msg.findings,
         urls: msg.urls,
         cssUrls: msg.cssUrls,
@@ -318,6 +319,7 @@ export async function normalizeFileInPackage(path, options = {}) {
     updatedFile: { ...mutationResult.file },
     warning: mutationResult.warning,
     ...derived,
+    flowChains: derived.flowChains ?? [],
     runtime: "main-thread-fallback",
   };
 }
@@ -371,6 +373,7 @@ export async function forceScanFileInPackage(path, options = {}) {
     updatedFile: { ...mutationResult.file },
     warning: mutationResult.warning,
     ...derived,
+    flowChains: derived.flowChains ?? [],
     runtime: "main-thread-fallback",
   };
 }

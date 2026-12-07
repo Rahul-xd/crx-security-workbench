@@ -10,7 +10,9 @@
     "dev": "vite",
     "build:pwa": "vite build --mode pwa",
     "build:offline": "vite build --mode offline",
-    "preview": "vite preview --outDir dist"
+    "preview": "vite preview --outDir dist",
+    "test": "vitest run",
+    "test:watch": "vitest"
   },
   "dependencies": {
     "@codemirror/commands": "^6.11.2",

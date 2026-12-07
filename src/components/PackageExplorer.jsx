@@ -4,15 +4,19 @@ import {
   X,
   Folder,
   FileCode,
-  FileText,
+  Braces,
+  Code,
+  Palette,
+  Image,
   Cpu,
-  FileArchive,
+  FileText,
   SlidersHorizontal,
   ShieldAlert,
   RotateCcw,
 } from "lucide-react";
 import { useWorkbenchStore } from "../store/useWorkbenchStore.js";
 import { DEFAULT_IGNORE_GLOBS } from "../engine/vendorAndEntropy.js";
+import { getContextTooltip } from "../utils/contextMeta.js";
 
 const CONTEXT_ORDER = {
   SW: 0,
@@ -63,6 +67,41 @@ const CONTEXT_CHIPS = [
   { id: "OBF", label: "OBF" },
   { id: "TROJAN", label: "TROJAN" },
 ];
+
+const CHIP_TOOLTIPS = {
+  ALL: "Show all files in the package",
+  CS: "Content Scripts — ISOLATED and MAIN world injected scripts",
+  DNR: "Declarative Net Request — MV3 static JSON rulesets",
+  WASM: "WebAssembly — compiled .wasm binary modules",
+  OBF: "Obfuscated / High-Entropy — scripts flagged for packing or obfuscation",
+  TROJAN: "Trojan Vendor/Locale — skipped library files calling privileged extension APIs",
+};
+
+function getFileTypeIcon(file, isDnr) {
+  const path = file.path || "";
+  if (file.isWasm) {
+    return <Cpu className="h-3.5 w-3.5 shrink-0 text-rose-400" />;
+  }
+  if (/\.(png|jpe?g|gif|webp|ico|svg)$/i.test(path)) {
+    return <Image className="h-3.5 w-3.5 shrink-0 text-emerald-400" />;
+  }
+  if (file.isBinary) {
+    return <Cpu className="h-3.5 w-3.5 shrink-0 text-slate-400" />;
+  }
+  if (/\.(js|mjs|cjs|ts|jsx|tsx)$/i.test(path)) {
+    return <FileCode className="h-3.5 w-3.5 shrink-0 text-amber-400" />;
+  }
+  if (isDnr || /\.json$/i.test(path)) {
+    return <Braces className="h-3.5 w-3.5 shrink-0 text-sky-400" />;
+  }
+  if (/\.html?$/i.test(path)) {
+    return <Code className="h-3.5 w-3.5 shrink-0 text-orange-400" />;
+  }
+  if (/\.css$/i.test(path)) {
+    return <Palette className="h-3.5 w-3.5 shrink-0 text-violet-400" />;
+  }
+  return <FileText className="h-3.5 w-3.5 shrink-0 text-slate-400" />;
+}
 
 function getPrimaryContextRank(contexts) {
   let best = CONTEXT_ORDER.UNKNOWN;
@@ -143,7 +182,6 @@ function FileRow({
 }) {
   const visibleContexts = (file.contexts ?? []).filter((c) => c !== "UNKNOWN");
   const isDnr = dnrRuleSet.has(file.path);
-  const isJs = /\.(js|mjs|cjs|ts|jsx|tsx)$/i.test(file.path);
   const isObfFlagged = Boolean(file.isObfuscated || file.highEntropy);
 
   const obfTooltip = [
@@ -179,19 +217,7 @@ function FileRow({
         className="h-3.5 w-3.5 shrink-0 cursor-pointer accent-sky-500 disabled:cursor-not-allowed disabled:opacity-35"
       />
 
-      {file.isWasm ? (
-        <Cpu className="h-3.5 w-3.5 shrink-0 text-fuchsia-400" />
-      ) : file.isBinary ? (
-        <FileArchive className="h-3.5 w-3.5 shrink-0 text-slate-500" />
-      ) : isJs ? (
-        <FileCode
-          className={`h-3.5 w-3.5 shrink-0 ${
-            muted && !file.hasTrojanApi ? "text-slate-500" : "text-amber-300/80"
-          }`}
-        />
-      ) : (
-        <FileText className="h-3.5 w-3.5 shrink-0 text-slate-400" />
-      )}
+      {getFileTypeIcon(file, isDnr)}
 
       <div
         className="min-w-0 flex-1 truncate"
@@ -300,7 +326,7 @@ function FileRow({
       {visibleContexts.slice(0, 2).map((ctx) => (
         <span
           key={ctx}
-          title={`Execution context: ${ctx}`}
+          title={getContextTooltip(ctx)}
           className={`shrink-0 rounded px-1 py-0.5 font-mono text-[9px] font-bold ${
             CONTEXT_BADGE_STYLES[ctx] || "bg-slate-800 text-slate-300"
           }`}
@@ -842,6 +868,7 @@ export default function PackageExplorer() {
               <button
                 key={chip.id}
                 type="button"
+                title={CHIP_TOOLTIPS[chip.id] || getContextTooltip(chip.id)}
                 onClick={() => setContextFilter(chip.id)}
                 className={`rounded px-1.5 py-0.5 font-mono text-[10px] font-semibold transition ${
                   active

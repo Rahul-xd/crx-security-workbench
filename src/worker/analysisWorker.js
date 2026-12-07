@@ -122,6 +122,7 @@ self.onmessage = async (event) => {
         updatedFile: mutationResult.file,
         warning: mutationResult.warning,
         ...derived,
+        flowChains: derived.flowChains ?? [],
       });
     } catch (err) {
       self.postMessage({
@@ -155,6 +156,7 @@ self.onmessage = async (event) => {
         updatedFile: mutationResult.file,
         warning: mutationResult.warning,
         ...derived,
+        flowChains: derived.flowChains ?? [],
       });
     } catch (err) {
       self.postMessage({

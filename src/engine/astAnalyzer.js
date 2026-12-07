@@ -595,9 +595,13 @@ function extractUrlsFromTemplateLiteral(node) {
     const candidate = assembledParts.join("").trim();
     // Stop at first whitespace so multiline HTML templates don't get captured as one URL
     const token = candidate.split(/\s+/)[0];
-    if (token && URL_LITERAL_RE.test(token)) {
-      found.push(token);
-      return found;
+    if (token) {
+      for (const segment of token.split(/(?=(?:https?|wss?):\/\/)/i)) {
+        if (segment && URL_LITERAL_RE.test(segment)) {
+          found.push(segment);
+        }
+      }
+      if (found.length > 0) return found;
     }
   }
 

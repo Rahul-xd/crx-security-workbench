@@ -22,12 +22,14 @@ import {
   Plus,
   SlidersHorizontal,
   FileCode,
+  ExternalLink,
 } from "lucide-react";
 import { useWorkbenchStore } from "../store/useWorkbenchStore.js";
 import {
   classifyUrls,
   splitUrlForDisplay,
 } from "../engine/urlClassifier.js";
+import { getContextTooltip } from "../utils/contextMeta.js";
 
 const SENSITIVE_PERMS = new Set([
   "cookies",
@@ -151,6 +153,23 @@ function extractMatchedRuleFromReason(reason, fallbackHost) {
   return m ? m[1] : fallbackHost;
 }
 
+function isNavigableHttpUrl(rawUrl) {
+  if (typeof rawUrl !== "string") return false;
+  const trimmed = rawUrl.trim();
+  if (!trimmed || /\s/.test(trimmed) || trimmed.includes("*") || trimmed.includes("${")) {
+    return false;
+  }
+  try {
+    const parsed = new URL(trimmed);
+    return (
+      (parsed.protocol === "http:" || parsed.protocol === "https:") &&
+      Boolean(parsed.hostname)
+    );
+  } catch {
+    return false;
+  }
+}
+
 function HopButton({ roleLabel, endpoint, onJump }) {
   return (
     <button
@@ -159,7 +178,7 @@ function HopButton({ roleLabel, endpoint, onJump }) {
       title={endpoint.snippet || `${endpoint.file}:${endpoint.line}`}
       className="mt-1.5 flex w-full items-center gap-2 rounded border border-slate-700/80 bg-slate-950/90 px-2 py-1.5 text-left font-mono text-[11px] text-slate-200 transition hover:border-sky-500 hover:bg-sky-950/50"
     >
-      <span className="w-9 shrink-0 text-[9px] font-bold tracking-wide text-slate-400">
+      <span className="w-11 shrink-0 text-[9px] font-bold tracking-wide text-slate-400">
         {roleLabel}
       </span>
       <span className="min-w-0 flex-1 truncate">
@@ -167,6 +186,7 @@ function HopButton({ roleLabel, endpoint, onJump }) {
         <span className="text-slate-400">({endpoint.api})</span>
       </span>
       <span
+        title={getContextTooltip(endpoint.context)}
         className={`shrink-0 rounded px-1.5 py-0.5 text-[9px] font-bold ${
           CTX_PILL[endpoint.context] || CTX_PILL.UNKNOWN
         }`}
@@ -279,6 +299,7 @@ export default function TriagePanel() {
 
   const meta = report?.metadata ?? null;
   const flows = report?.flows ?? [];
+  const flowChains = report?.flowChains ?? [];
   const findings = report?.findings ?? [];
   const urls = report?.urls ?? [];
   const cssUrls = report?.cssUrls ?? [];
@@ -352,8 +373,35 @@ export default function TriagePanel() {
         count += 1;
       }
     }
+    for (const c of flowChains) {
+      if (
+        c.hop1.sender.file === activePath ||
+        c.hop1.receiver.file === activePath ||
+        c.hop2.receiver.file === activePath
+      ) {
+        count += 1;
+      }
+    }
     return count;
-  }, [flows, activePath]);
+  }, [flows, flowChains, activePath]);
+
+  const filteredChains = useMemo(() => {
+    return flowChains.filter((c) => {
+      if (
+        flowsThisFileOnly &&
+        activePath &&
+        c.hop1.sender.file !== activePath &&
+        c.hop1.receiver.file !== activePath &&
+        c.hop2.receiver.file !== activePath
+      ) {
+        return false;
+      }
+      if (riskFilter !== "ALL" && c.risk !== riskFilter) {
+        return false;
+      }
+      return true;
+    });
+  }, [flowChains, flowsThisFileOnly, activePath, riskFilter]);
 
   const filteredFlows = useMemo(() => {
     return flows.filter((f) => {
@@ -893,7 +941,7 @@ export default function TriagePanel() {
       <div className="min-h-0 flex-1 overflow-auto p-2.5">
         {rightTab === "flows" && (
           <div>
-            {flows.length > 0 && (
+            {(flows.length > 0 || flowChains.length > 0) && (
               <div className="mb-2.5 flex flex-wrap items-center justify-between gap-1.5">
                 <div className="flex flex-wrap gap-1">
                   {["ALL", "CRITICAL", "HIGH", "MEDIUM", "INFO"].map((lvl) => (
@@ -916,7 +964,7 @@ export default function TriagePanel() {
                   type="button"
                   disabled={!activePath}
                   onClick={toggleFlowsThisFileOnly}
-                  title="Show only cross-context flows where the active file is sender or receiver"
+                  title="Show only cross-context flows and chains involving the active file"
                   className={`inline-flex items-center gap-1 rounded border px-2 py-0.5 font-mono text-[10px] font-semibold transition disabled:cursor-not-allowed disabled:opacity-40 ${
                     flowsThisFileOnly
                       ? "border-sky-500 bg-sky-950 text-sky-200"
@@ -929,15 +977,110 @@ export default function TriagePanel() {
               </div>
             )}
 
-            {filteredFlows.length === 0 ? (
+            {filteredChains.length > 0 && (
+              <section className="mb-3">
+                <div className="mb-1.5 flex items-center justify-between font-mono text-[10px] font-bold tracking-wider text-red-300 uppercase">
+                  <span>Multi-Hop Chains ({filteredChains.length})</span>
+                  <span className="text-[9px] font-normal text-slate-500">
+                    Escalating 2-hop relays
+                  </span>
+                </div>
+
+                {filteredChains.map((chain) => (
+                  <article
+                    key={chain.id}
+                    className={`mb-2.5 rounded-md border border-slate-700/90 border-l-4 bg-slate-900/95 p-2.5 ${
+                      RISK_CARD_BORDER[chain.risk] || "border-l-orange-500"
+                    }`}
+                  >
+                    <div className="mb-1 flex flex-wrap items-center gap-1.5">
+                      <span
+                        className={`rounded px-1.5 py-0.5 font-mono text-[10px] font-extrabold ${
+                          RISK_PILL[chain.risk] || RISK_PILL.HIGH
+                        }`}
+                      >
+                        {chain.risk}
+                      </span>
+                      <span className="rounded border border-fuchsia-700/80 bg-fuchsia-950/80 px-1.5 py-0.5 font-mono text-[9px] font-bold text-fuchsia-200">
+                        2-HOP
+                      </span>
+                      <span className="font-mono text-[11px] font-semibold text-slate-100">
+                        {chain.route}
+                      </span>
+                    </div>
+
+                    <p className="text-xs leading-snug text-slate-300">{chain.reason}</p>
+
+                    <div className="mt-1 font-mono text-[10px] text-sky-300/90">
+                      {chain.hop1.channel} [{chain.hop1.key}] &rarr; {chain.hop2.channel} [
+                      {chain.hop2.key}]
+                    </div>
+
+                    <HopButton
+                      roleLabel="ORIGIN"
+                      endpoint={chain.hop1.sender}
+                      onJump={jumpToLocation}
+                    />
+
+                    <div className="mt-1.5 flex w-full items-center gap-1.5 rounded border border-slate-700/80 bg-slate-950/90 px-2 py-1.5 font-mono text-[11px] text-slate-200">
+                      <span className="w-11 shrink-0 text-[9px] font-bold tracking-wide text-amber-400">
+                        RELAY
+                      </span>
+                      <button
+                        type="button"
+                        onClick={() =>
+                          jumpToLocation(chain.hop1.receiver.file, chain.hop1.receiver.line)
+                        }
+                        title={`Jump to relay receiver ${chain.hop1.receiver.file}:${chain.hop1.receiver.line} (${chain.hop1.receiver.api})`}
+                        className="min-w-0 flex-1 truncate text-left transition hover:text-sky-300 hover:underline"
+                      >
+                        {chain.hop1.receiver.file}:{chain.hop1.receiver.line}
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() =>
+                          jumpToLocation(chain.hop2.sender.file, chain.hop2.sender.line)
+                        }
+                        title={`Jump to relay forwarder ${chain.hop2.sender.file}:${chain.hop2.sender.line} (${chain.hop2.sender.api})`}
+                        className="shrink-0 rounded border border-slate-700 bg-slate-900 px-1.5 py-0.5 text-[10px] text-sky-300 transition hover:border-sky-500 hover:bg-sky-950/60"
+                      >
+                        &rarr; L{chain.hop2.sender.line}
+                      </button>
+                      <span
+                        title={getContextTooltip(chain.hop1.receiver.context)}
+                        className={`shrink-0 rounded px-1.5 py-0.5 text-[9px] font-bold ${
+                          CTX_PILL[chain.hop1.receiver.context] || CTX_PILL.UNKNOWN
+                        }`}
+                      >
+                        {chain.hop1.receiver.context}
+                      </span>
+                    </div>
+
+                    <HopButton
+                      roleLabel="TARGET"
+                      endpoint={chain.hop2.receiver}
+                      onJump={jumpToLocation}
+                    />
+
+                    {(chain.targetSinks?.length ?? 0) > 0 && (
+                      <div className="mt-2 font-mono text-[10px] text-orange-300">
+                        Target Sinks: {chain.targetSinks.join(", ")}
+                      </div>
+                    )}
+                  </article>
+                ))}
+              </section>
+            )}
+
+            {filteredFlows.length === 0 && filteredChains.length === 0 ? (
               <div className="rounded-lg border border-slate-800 bg-slate-950/60 p-4 text-center text-xs text-slate-500">
-                {flows.length === 0
+                {flows.length === 0 && flowChains.length === 0
                   ? "No cross-context flows linked across extension files."
                   : flowsThisFileOnly
                     ? `No flows match "${riskFilter}" for ${activePath}.`
                     : `No flows with risk "${riskFilter}".`}
               </div>
-            ) : (
+            ) : filteredFlows.length > 0 ? (
               <>
                 {paginatedFlows.map((flow) => (
                   <article
@@ -1002,7 +1145,7 @@ export default function TriagePanel() {
                   </button>
                 )}
               </>
-            )}
+            ) : null}
 
             {omittedWildcardFlows > 0 && (
               <div className="mt-2 rounded-md border border-slate-800 bg-slate-950/60 px-2.5 py-1.5 font-mono text-[10px] leading-snug text-slate-400">
@@ -1073,6 +1216,7 @@ export default function TriagePanel() {
                         {item.file}:{item.line}
                       </span>
                       <span
+                        title={getContextTooltip(item.context)}
                         className={`shrink-0 rounded px-1.5 py-0.5 text-[9px] font-bold ${
                           CTX_PILL[item.context] || CTX_PILL.UNKNOWN
                         }`}
@@ -1374,6 +1518,7 @@ export default function TriagePanel() {
                 {paginatedUrls.map((item, idx) => {
                 const cls = item.classification;
                 const isThreat = cls.category === "threat";
+                const canOpenUrl = isNavigableHttpUrl(item.url);
                 const cardKey = `${item.source}:${item.file}:${item.line}:${
                   urlCardIndexes.get(item) ?? idx
                 }`;
@@ -1443,6 +1588,7 @@ export default function TriagePanel() {
                           {item.file}:{item.line}
                         </span>
                         <span
+                          title={getContextTooltip(item.context)}
                           className={`ml-1 shrink-0 rounded px-1 py-0.5 text-[8px] font-bold ${
                             CTX_PILL[item.context] || CTX_PILL.UNKNOWN
                           }`}
@@ -1452,6 +1598,27 @@ export default function TriagePanel() {
                       </button>
 
                       <div className="flex shrink-0 items-center gap-1">
+                        {canOpenUrl && (
+                          <a
+                            href={item.url}
+                            target="_blank"
+                            rel="noopener noreferrer"
+                            title={
+                              isThreat
+                                ? `Open threat URL in new tab (caution: ${cls.reason})`
+                                : `Open ${item.url} in new tab`
+                            }
+                            className={`inline-flex items-center gap-0.5 rounded border px-1.5 py-0.5 font-mono text-[9px] transition ${
+                              isThreat
+                                ? "border-red-800/90 bg-red-950/60 text-red-200 hover:border-red-500 hover:bg-red-900/70"
+                                : "border-slate-700 bg-slate-800 text-sky-300 hover:border-sky-500 hover:bg-slate-700"
+                            }`}
+                          >
+                            <ExternalLink className="h-2.5 w-2.5" />
+                            <span>Open</span>
+                          </a>
+                        )}
+
                         <button
                           type="button"
                           onClick={() => handleCopyUrl(item.url, cardKey)}
@@ -1763,6 +1930,7 @@ export default function TriagePanel() {
                           </span>
                           {primaryCtx !== "UNKNOWN" && (
                             <span
+                              title={getContextTooltip(primaryCtx)}
                               className={`shrink-0 rounded px-1 py-0.5 font-mono text-[9px] font-bold ${
                                 CTX_PILL[primaryCtx] || CTX_PILL.UNKNOWN
                               }`}

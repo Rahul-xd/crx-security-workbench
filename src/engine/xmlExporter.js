@@ -366,6 +366,38 @@ function buildPreambleXml(report, selectedSet, dnrRuleSet, options = {}) {
   }
   out.push(`  </manifest_audit>`);
 
+  // 4a. Multi-Hop Escalating Flow Chains (2-hop trust-boundary relays)
+  const flowChains = report.flowChains ?? [];
+  if (flowChains.length > 0) {
+    out.push(`  <multi_hop_chains count="${flowChains.length}">`);
+    for (const c of flowChains) {
+      const originSpec = `${c.hop1.sender.file}:${c.hop1.sender.line}(${c.hop1.sender.context})`;
+      const relaySpec = `${c.hop1.receiver.file}:${c.hop1.receiver.line}->${c.hop2.sender.line}(${c.hop1.receiver.context})`;
+      const targetSpec = `${c.hop2.receiver.file}:${c.hop2.receiver.line}(${c.hop2.receiver.context})`;
+      const channelsSpec = `${c.hop1.channel} -> ${c.hop2.channel}`;
+      const keysSpec = `${c.hop1.key} -> ${c.hop2.key}`;
+      const sinksSpec = (c.targetSinks ?? []).join(",");
+
+      const attrs = [
+        `id="${escapeXml(c.id)}"`,
+        `risk="${escapeXml(c.risk)}"`,
+        `route="${escapeXml(c.route)}"`,
+        `origin="${escapeXml(originSpec)}"`,
+        `relay="${escapeXml(relaySpec)}"`,
+        `target="${escapeXml(targetSpec)}"`,
+        `channels="${escapeXml(channelsSpec)}"`,
+        `keys="${escapeXml(keysSpec)}"`,
+      ];
+      if (sinksSpec) {
+        attrs.push(`sinks="${escapeXml(sinksSpec)}"`);
+      }
+      attrs.push(`reason="${escapeXml(c.reason)}"`);
+
+      out.push(`    <chain ${attrs.join(" ")} />`);
+    }
+    out.push(`  </multi_hop_chains>`);
+  }
+
   // 4. Compact Cross-Context Flows (always include CRITICAL/HIGH/MEDIUM; optional capped INFO)
   const nonInfoFlows = flows.filter((f) => f.risk !== "INFO");
   const infoFlows = flows.filter((f) => f.risk === "INFO");

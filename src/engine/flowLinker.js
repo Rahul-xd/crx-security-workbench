@@ -14,6 +14,8 @@ const HIGH_RISK_SINKS = [
 ];
 
 const UNTRUSTED_CONTEXTS = new Set(["CS_MAIN", "CS_ISOLATED", "WAR"]);
+const CHAIN_UNTRUSTED_ORIGINS = new Set(["CS_MAIN", "WAR"]);
+const SANDBOX_RELAY_CONTEXTS = new Set(["UI", "CS_ISOLATED"]);
 const RISK_ORDER = { CRITICAL: 0, HIGH: 1, MEDIUM: 2, INFO: 3 };
 const WILDCARD_RECEIVER_CONTEXT_PRIORITY = {
   SW: 0,
@@ -27,11 +29,28 @@ const WILDCARD_RECEIVER_CONTEXT_PRIORITY = {
 };
 const MAX_WILDCARD_EDGES_PER_RECEIVER = 8;
 const MAX_GLOBAL_WILDCARD_INFO_FLOWS = 60;
+const MAX_MULTI_HOP_CHAINS = 25;
 
 function getDangerousSinks(receiver) {
   return (receiver.nearbySinks ?? []).filter((sink) =>
     HIGH_RISK_SINKS.some((h) => sink === h || sink.startsWith(`${h}.`))
   );
+}
+
+function getChainTargetSinks(receiver) {
+  const matched = [];
+  const seen = new Set();
+
+  for (const sink of receiver.nearbySinks ?? []) {
+    const isHighRisk = HIGH_RISK_SINKS.some((h) => sink === h || sink.startsWith(`${h}.`));
+    const isStorageSink = sink === "chrome.storage" || sink.startsWith("chrome.storage.");
+    if ((isHighRisk || isStorageSink) && !seen.has(sink)) {
+      seen.add(sink);
+      matched.push(sink);
+    }
+  }
+
+  return matched;
 }
 
 function scoreFlow(sender, receiver) {
@@ -109,16 +128,235 @@ function isBetterRepresentative(a, b) {
   return (a.receiver.line ?? 0) - (b.receiver.line ?? 0) < 0;
 }
 
+function isBetterChainRepresentative(a, b) {
+  const riskDiff = RISK_ORDER[a.risk] - RISK_ORDER[b.risk];
+  if (riskDiff !== 0) return riskDiff < 0;
+
+  const sinkDiff = (b.targetSinks?.length ?? 0) - (a.targetSinks?.length ?? 0);
+  if (sinkDiff !== 0) return sinkDiff < 0;
+
+  const lineDiff = (a.hop1.sender.line ?? 0) - (b.hop1.sender.line ?? 0);
+  if (lineDiff !== 0) return lineDiff < 0;
+
+  return (a.hop2.sender.line ?? 0) - (b.hop2.sender.line ?? 0) < 0;
+}
+
 function getWildcardReceiverRank(context) {
   return WILDCARD_RECEIVER_CONTEXT_PRIORITY[context] ?? WILDCARD_RECEIVER_CONTEXT_PRIORITY.UNKNOWN;
 }
 
+function isEscalatingTwoHopRoute(hop1, hop2) {
+  const originCtx = hop1.sender.context;
+  const relayInCtx = hop1.receiver.context;
+  const relayOutCtx = hop2.sender.context;
+  const targetCtx = hop2.receiver.context;
+
+  if (targetCtx !== "SW" || relayInCtx !== relayOutCtx) {
+    return false;
+  }
+
+  // CS_MAIN / WAR -> CS_ISOLATED -> SW
+  if (CHAIN_UNTRUSTED_ORIGINS.has(originCtx) && relayInCtx === "CS_ISOLATED") {
+    return true;
+  }
+
+  // SANDBOX -> UI / CS_ISOLATED -> SW
+  if (originCtx === "SANDBOX" && SANDBOX_RELAY_CONTEXTS.has(relayInCtx)) {
+    return true;
+  }
+
+  return false;
+}
+
+function scoreMultiHopChain(hop1, hop2) {
+  const originCtx = hop1.sender.context;
+  const relayCtx = hop1.receiver.context;
+  const targetCtx = hop2.receiver.context;
+  const route = `${originCtx} -> ${relayCtx} -> ${targetCtx}`;
+
+  const highRiskSinks = getDangerousSinks(hop2.receiver);
+  const allTargetSinks = getChainTargetSinks(hop2.receiver);
+
+  if (CHAIN_UNTRUSTED_ORIGINS.has(originCtx) && allTargetSinks.length > 0) {
+    return {
+      risk: "CRITICAL",
+      route,
+      targetSinks: allTargetSinks,
+      reason: `Untrusted ${originCtx} relays via ${relayCtx} into SW sinks (${allTargetSinks.join(", ")}).`,
+    };
+  }
+
+  if (originCtx === "SANDBOX" && highRiskSinks.length > 0) {
+    return {
+      risk: "CRITICAL",
+      route,
+      targetSinks: highRiskSinks,
+      reason: `Sandboxed page relays via ${relayCtx} into privileged SW sinks (${highRiskSinks.join(", ")}).`,
+    };
+  }
+
+  return {
+    risk: "HIGH",
+    route,
+    targetSinks: allTargetSinks,
+    reason: `Escalating 2-hop trust-boundary chain (${route}) reaches privileged SW.`,
+  };
+}
+
+/**
+ * Stitches escalating 2-hop trust-boundary chains (CS_MAIN/WAR -> CS_ISOLATED -> SW and
+ * SANDBOX -> UI/CS_ISOLATED -> SW) from pre-dedupe raw edges using strict handler
+ * line-range containment on the relay file to prevent false-positive chaining.
+ */
+export function stitchMultiHopFlows(rawEdges, endpoints = []) {
+  if (!Array.isArray(rawEdges) || rawEdges.length === 0) {
+    return [];
+  }
+
+  // Count distinct sender endpoints per (file, channel) for null-range storage-receiver fallback
+  const senderIdsByFileChannel = new Map();
+  if (Array.isArray(endpoints) && endpoints.length > 0) {
+    for (let i = 0; i < endpoints.length; i++) {
+      const ep = endpoints[i];
+      if (!ep || ep.role !== "sender") continue;
+      const key = `${ep.file}|${ep.channel}`;
+      if (!senderIdsByFileChannel.has(key)) senderIdsByFileChannel.set(key, new Set());
+      senderIdsByFileChannel.get(key).add(ep.id);
+    }
+  } else {
+    for (let i = 0; i < rawEdges.length; i++) {
+      const s = rawEdges[i]?.sender;
+      if (!s) continue;
+      const key = `${s.file}|${s.channel}`;
+      if (!senderIdsByFileChannel.has(key)) senderIdsByFileChannel.set(key, new Set());
+      senderIdsByFileChannel.get(key).add(s.id);
+    }
+  }
+
+  // Index candidate hop2 edges (entering SW) by relay sender file for O(N) lookup
+  const hop2BySenderFile = new Map();
+  for (let i = 0; i < rawEdges.length; i++) {
+    const edge = rawEdges[i];
+    if (!edge || edge.receiver?.context !== "SW") continue;
+    const senderCtx = edge.sender?.context;
+    if (senderCtx !== "CS_ISOLATED" && senderCtx !== "UI") continue;
+
+    const relayFile = edge.sender.file;
+    if (!hop2BySenderFile.has(relayFile)) hop2BySenderFile.set(relayFile, []);
+    hop2BySenderFile.get(relayFile).push(edge);
+  }
+
+  if (hop2BySenderFile.size === 0) {
+    return [];
+  }
+
+  const dedupedChains = new Map();
+
+  for (let i = 0; i < rawEdges.length; i++) {
+    const hop1 = rawEdges[i];
+    if (!hop1) continue;
+
+    const originCtx = hop1.sender?.context;
+    if (!CHAIN_UNTRUSTED_ORIGINS.has(originCtx) && originCtx !== "SANDBOX") continue;
+
+    const relayFile = hop1.receiver?.file;
+    const candidateHop2s = hop2BySenderFile.get(relayFile);
+    if (!candidateHop2s || candidateHop2s.length === 0) continue;
+
+    const startLine = hop1.receiver.handlerStartLine;
+    const endLine = hop1.receiver.handlerEndLine;
+    const hasHandlerRange = startLine != null && endLine != null;
+
+    for (let j = 0; j < candidateHop2s.length; j++) {
+      const hop2 = candidateHop2s[j];
+      if (!isEscalatingTwoHopRoute(hop1, hop2)) continue;
+      if (hop1.sender.file === hop2.receiver.file) continue;
+      if (hop1.receiver.file !== hop2.sender.file) continue;
+
+      // Strict containment guard: hop2 sender must sit inside hop1 receiver's handler range,
+      // or (only when handlerStartLine is null) relay file has <= 2 senders on hop2.channel.
+      let contained = false;
+      if (hasHandlerRange) {
+        const sendLine = hop2.sender.line;
+        contained = sendLine != null && sendLine >= startLine && sendLine <= endLine;
+      } else if (startLine == null) {
+        const count =
+          senderIdsByFileChannel.get(`${hop2.sender.file}|${hop2.channel}`)?.size ?? 0;
+        contained = count > 0 && count <= 2;
+      }
+
+      if (!contained) continue;
+
+      const { risk, route, targetSinks, reason } = scoreMultiHopChain(hop1, hop2);
+      const chain = {
+        id: "",
+        risk,
+        route,
+        reason,
+        hop1: {
+          channel: hop1.channel,
+          key: hop1.key,
+          sender: hop1.sender,
+          receiver: hop1.receiver,
+        },
+        hop2: {
+          channel: hop2.channel,
+          key: hop2.key,
+          sender: hop2.sender,
+          receiver: hop2.receiver,
+        },
+        targetSinks,
+      };
+
+      const dedupeKey = [
+        hop1.sender.file,
+        hop1.receiver.file,
+        hop2.receiver.file,
+        hop1.channel,
+        hop2.channel,
+        hop1.key,
+        hop2.key,
+      ].join("|");
+
+      const existing = dedupedChains.get(dedupeKey);
+      if (!existing || isBetterChainRepresentative(chain, existing)) {
+        dedupedChains.set(dedupeKey, chain);
+      }
+    }
+  }
+
+  const chains = [...dedupedChains.values()];
+  chains.sort((a, b) => {
+    const riskDiff = RISK_ORDER[a.risk] - RISK_ORDER[b.risk];
+    if (riskDiff !== 0) return riskDiff;
+    const sinkDiff = (b.targetSinks?.length ?? 0) - (a.targetSinks?.length ?? 0);
+    if (sinkDiff !== 0) return sinkDiff;
+    const routeDiff = a.route.localeCompare(b.route);
+    if (routeDiff !== 0) return routeDiff;
+    const originDiff = a.hop1.sender.file.localeCompare(b.hop1.sender.file);
+    if (originDiff !== 0) return originDiff;
+    const relayDiff = a.hop1.receiver.file.localeCompare(b.hop1.receiver.file);
+    if (relayDiff !== 0) return relayDiff;
+    const targetDiff = a.hop2.receiver.file.localeCompare(b.hop2.receiver.file);
+    if (targetDiff !== 0) return targetDiff;
+    return (a.hop1.sender.line ?? 0) - (b.hop1.sender.line ?? 0);
+  });
+
+  const capped = chains.slice(0, MAX_MULTI_HOP_CHAINS);
+  for (let i = 0; i < capped.length; i++) {
+    capped[i].id = `chain-${i + 1}`;
+  }
+
+  return capped;
+}
+
 /**
  * Links 1-hop cross-context sender -> receiver endpoints across all 5 extension channels,
+ * stitches escalating 2-hop trust-boundary chains BEFORE dedupe/wildcard capping,
  * suppresses intra-context / same-file storage noise, deduplicates repetitive INFO and
  * multi-site storage edges by (channel, key, sender.file, receiver.file) with `occurrences`,
  * globally caps wildcard INFO flows at 60 (prioritizing SW -> CS_ISOLATED/UI -> UNKNOWN),
- * and returns `{ flows, omittedWildcardFlows }`.
+ * and returns `{ flows, flowChains, omittedWildcardFlows }`.
  */
 export function linkCrossContextFlowsWithStats(endpoints) {
   const senders = endpoints.filter((e) => e.role === "sender");
@@ -178,6 +416,9 @@ export function linkCrossContextFlowsWithStats(endpoints) {
       }
     }
   }
+
+  // Stitch escalating 2-hop chains BEFORE deduplication and global wildcard INFO capping
+  const flowChains = stitchMultiHopFlows(rawEdges, endpoints);
 
   // Deduplicate multi-site storage edges (all risks) and repetitive INFO edges (all channels)
   // by (channel, key, sender.file, receiver.file), keeping the highest-risk representative.
@@ -287,6 +528,7 @@ export function linkCrossContextFlowsWithStats(endpoints) {
 
   return {
     flows,
+    flowChains,
     omittedWildcardFlows,
   };
 }

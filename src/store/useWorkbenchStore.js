@@ -219,6 +219,11 @@ function buildRiskyPathSet(report) {
     if (flow.sender?.file) risky.add(flow.sender.file);
     if (flow.receiver?.file) risky.add(flow.receiver.file);
   }
+  for (const chain of report.flowChains ?? []) {
+    if (chain.hop1?.sender?.file) risky.add(chain.hop1.sender.file);
+    if (chain.hop1?.receiver?.file) risky.add(chain.hop1.receiver.file);
+    if (chain.hop2?.receiver?.file) risky.add(chain.hop2.receiver.file);
+  }
   for (const finding of report.findings ?? []) {
     if (finding.file) risky.add(finding.file);
   }
@@ -257,7 +262,7 @@ function computeSelectionForRules(report, rules, ignoreGlobsText) {
     if (globIgnored) continue;
 
     if (file.isMeta) continue;
-    if (file.isVendor && !rules.includeVendor) continue;
+    if (file.isVendor && !file.isManifestEntrypoint && !rules.includeVendor) continue;
     if (file.isLocale && !rules.includeLocale) continue;
 
     const isDnr = dnrRuleSet.has(file.path);
@@ -324,6 +329,7 @@ function applyFileUpdatedDelta(report, delta) {
     files: nextFiles,
     endpoints: delta.endpoints ?? report.endpoints,
     flows: delta.flows ?? report.flows,
+    flowChains: delta.flowChains ?? report.flowChains ?? [],
     findings: delta.findings ?? report.findings,
     urls: delta.urls ?? report.urls,
     cssUrls: delta.cssUrls ?? report.cssUrls,
@@ -409,7 +415,7 @@ export const useWorkbenchStore = create((set, get) => ({
       const tokenStats = estimateSelectedTokens(report, selectedPaths);
       const activePath = pickInitialActivePath(report.files);
       const defaultTab =
-        report.flows.length > 0
+        report.flows.length > 0 || (report.flowChains?.length ?? 0) > 0
           ? "flows"
           : report.findings.length > 0
             ? "findings"
@@ -492,7 +498,7 @@ export const useWorkbenchStore = create((set, get) => ({
       const tokenStats = estimateSelectedTokens(report, selectedPaths);
       const activePath = pickInitialActivePath(report.files);
       const defaultTab =
-        report.flows.length > 0
+        report.flows.length > 0 || (report.flowChains?.length ?? 0) > 0
           ? "flows"
           : report.findings.length > 0
             ? "findings"
@@ -1247,6 +1253,12 @@ export const useWorkbenchStore = create((set, get) => ({
     for (const flow of report.flows) {
       if (nonBinaryPaths.has(flow.sender.file)) next.add(flow.sender.file);
       if (nonBinaryPaths.has(flow.receiver.file)) next.add(flow.receiver.file);
+    }
+
+    for (const chain of report.flowChains ?? []) {
+      if (nonBinaryPaths.has(chain.hop1?.sender?.file)) next.add(chain.hop1.sender.file);
+      if (nonBinaryPaths.has(chain.hop1?.receiver?.file)) next.add(chain.hop1.receiver.file);
+      if (nonBinaryPaths.has(chain.hop2?.receiver?.file)) next.add(chain.hop2.receiver.file);
     }
 
     for (const finding of report.findings) {

@@ -374,6 +374,10 @@ export function assignPriorityGroup(file, dnrRuleSet) {
     return "noise_assets";
   }
 
+  if (file.isManifestEntrypoint && JS_EXT_RE.test(path)) {
+    return "core_scripts";
+  }
+
   if (file.isVendor || file.isIgnoredByGlob) {
     return "vendor";
   }
