@@ -31,6 +31,7 @@ const BLOCKED_BACKGROUND_KEYS = new Set([
   "/",
   "[",
   "]",
+  "m",
   "?",
   "ArrowUp",
   "ArrowDown",
@@ -89,6 +90,7 @@ function ExportModalContent({ onClose }) {
   const report = useWorkbenchStore((s) => s.report);
   const selectedPaths = useWorkbenchStore((s) => s.selectedPaths);
   const tokenStats = useWorkbenchStore((s) => s.tokenStats);
+  const activeBookmarks = useWorkbenchStore((s) => s.activeBookmarks);
   const exportOptions = useWorkbenchStore((s) => s.exportOptions);
   const updateExportOptions = useWorkbenchStore((s) => s.updateExportOptions);
   const resetExportOptions = useWorkbenchStore((s) => s.resetExportOptions);
@@ -108,7 +110,13 @@ function ExportModalContent({ onClose }) {
     } catch {
       return null;
     }
-  }, [report, selectedPaths, exportOptions, buildChunkedXmlBundle]);
+  }, [
+    report,
+    selectedPaths,
+    exportOptions,
+    activeBookmarks,
+    buildChunkedXmlBundle,
+  ]);
 
   const parts = bundle?.parts ?? [];
   const safePartIndex =
@@ -136,10 +144,11 @@ function ExportModalContent({ onClose }) {
         return;
       }
 
+      const lowerKey = e.key.toLowerCase();
       if (
         (e.ctrlKey || e.metaKey) &&
-        e.shiftKey &&
-        e.key.toLowerCase() === "f"
+        ((e.shiftKey && (lowerKey === "f" || lowerKey === "o")) ||
+          (!e.shiftKey && (lowerKey === "p" || lowerKey === "k")))
       ) {
         e.preventDefault();
         e.stopPropagation();
@@ -365,6 +374,23 @@ function ExportModalContent({ onClose }) {
                 />
                 <span>Include INFO Cross-Context Flows (capped at 40)</span>
               </label>
+
+                <label className="flex cursor-pointer items-center gap-2 select-none hover:text-wb-text">
+                  <input
+                    type="checkbox"
+                    checked={exportOptions.includeAnalystNotes !== false}
+                    onChange={(e) =>
+                      updateExportOptions({
+                        includeAnalystNotes: e.target.checked,
+                      })
+                    }
+                    className="h-3.5 w-3.5 accent-wb-accent"
+                  />
+                  <span>
+                    Include Analyst Review Notes (<code>&lt;analyst_notes&gt;</code>) (
+                    {activeBookmarks.length})
+                  </span>
+                </label>
             </div>
           </div>
 

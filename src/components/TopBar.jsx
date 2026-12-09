@@ -12,6 +12,7 @@ import {
   Sun,
   Moon,
   Keyboard,
+  Search,
 } from "lucide-react";
 import { useWorkbenchStore } from "../store/useWorkbenchStore.js";
 import ExportModal from "./ExportModal.jsx";
@@ -84,6 +85,7 @@ export default function TopBar({ onOpenArchivePicker, onOpenFolderPicker }) {
   );
   const toggleTriageCollapsed = useWorkbenchStore((s) => s.toggleTriageCollapsed);
   const toggleShortcutsModal = useWorkbenchStore((s) => s.toggleShortcutsModal);
+  const openPalette = useWorkbenchStore((s) => s.openPalette);
 
   const [menuOpen, setMenuOpen] = useState(false);
   const [exportOpen, setExportOpen] = useState(false);
@@ -244,6 +246,22 @@ export default function TopBar({ onOpenArchivePicker, onOpenFolderPicker }) {
           <span className="truncate font-mono text-xs text-wb-text-muted">
             No package loaded
           </span>
+        )}
+
+        {report && (
+          <button
+            type="button"
+            onClick={() => openPalette("files")}
+            title="Quick Open File (Ctrl+P / Ctrl+K) · Symbols (@ / Ctrl+Shift+O)"
+            aria-label="Quick Open File or Symbol Outline"
+            className="inline-flex h-7 shrink-0 items-center gap-1.5 rounded-md border border-wb-border bg-wb-panel px-2 text-xs text-wb-text-secondary transition-colors hover:border-wb-accent hover:bg-wb-surface hover:text-wb-text"
+          >
+            <Search className="h-3 w-3 text-wb-accent-text" />
+            <span className="hidden sm:inline">Quick Open</span>
+            <kbd className="rounded border border-wb-border bg-wb-base px-1 py-px font-mono text-[10px] font-semibold text-wb-text-muted">
+              Ctrl+P
+            </kbd>
+          </button>
         )}
 
         <div className="flex-1" />

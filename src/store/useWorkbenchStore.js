@@ -30,6 +30,7 @@ import { getPermissionRule } from "../engine/permissionApiMap.js";
 import {
   storageGet,
   storageSet,
+  storageRemove,
   storageGetJson,
   storageSetJson,
 } from "../utils/safeStorage.js";
@@ -49,6 +50,11 @@ const TRIAGE_COLLAPSED_KEY = "triage_collapsed";
 const EDITOR_INDENT_STORAGE_KEY = "editor_indent";
 const EDITOR_FONT_SIZE_STORAGE_KEY = "editor_font_size";
 const MAX_OPEN_TABS = 15;
+const REVIEW_NOTES_STORAGE_KEY = "review_notes";
+export const MAX_BOOKMARK_PACKAGES = 40;
+export const MAX_BOOKMARKS_PER_PKG = 100;
+export const MAX_NOTE_CHARS = 1000;
+export const MAX_SNIPPET_CHARS = 90;
 
 export const PANE_WIDTH_LIMITS = {
   LEFT_DEFAULT: 310,
@@ -80,6 +86,7 @@ export const DEFAULT_EXPORT_OPTIONS = {
   stripMediaB64: true,
   useCanonicalContent: true,
   includeInfoFlows: false,
+  includeAnalystNotes: true,
   promptPreset: "none",
 };
 
@@ -178,6 +185,10 @@ function sanitizeExportOptions(raw, base = DEFAULT_EXPORT_OPTIONS) {
       typeof src.includeInfoFlows === "boolean"
         ? src.includeInfoFlows
         : base.includeInfoFlows,
+    includeAnalystNotes:
+      typeof src.includeAnalystNotes === "boolean"
+        ? src.includeAnalystNotes
+        : base.includeAnalystNotes,
     promptPreset,
   };
 }
@@ -298,6 +309,166 @@ function loadInitialSelectionRules() {
 function loadInitialExportOptions() {
   const saved = storageGetJson(EXPORT_OPTIONS_STORAGE_KEY, null);
   return sanitizeExportOptions(saved, DEFAULT_EXPORT_OPTIONS);
+}
+
+const UNSAFE_PKG_KEYS = new Set(["__proto__", "prototype", "constructor"]);
+
+function sanitizeBookmarkTag(tag) {
+  if (tag === "benign" || tag === "todo") return tag;
+  return "suspicious";
+}
+
+function sanitizeBookmarkNote(note) {
+  return String(note ?? "")
+    .replace(/\r\n?/g, "\n")
+    .trim()
+    .slice(0, MAX_NOTE_CHARS);
+}
+
+function sanitizeBookmarkSnippet(snippet) {
+  return String(snippet ?? "")
+    .replace(/[\r\n\t]+/g, " ")
+    .replace(/\s+/g, " ")
+    .trim()
+    .slice(0, MAX_SNIPPET_CHARS);
+}
+
+function sortBookmarks(items) {
+  return [...items].sort(
+    (a, b) => a.file.localeCompare(b.file) || a.line - b.line
+  );
+}
+
+function normalizeBookmarkRecord(raw, fallbackIdx = 0) {
+  if (!raw || typeof raw !== "object") return null;
+  const file = typeof raw.file === "string" ? raw.file.trim() : "";
+  if (!file) return null;
+  const line = normalizeSafeLine(raw.line);
+  const createdAt = Number.isFinite(Number(raw.createdAt))
+    ? Math.trunc(Number(raw.createdAt))
+    : Date.now();
+  const id =
+    typeof raw.id === "string" && raw.id.length > 0
+      ? raw.id
+      : `bm_${createdAt}_${fallbackIdx}`;
+
+  return {
+    id,
+    file,
+    line,
+    tag: sanitizeBookmarkTag(raw.tag),
+    note: sanitizeBookmarkNote(raw.note),
+    snippet: sanitizeBookmarkSnippet(raw.snippet),
+    createdAt,
+  };
+}
+
+function loadReviewNotesStore() {
+  const saved = storageGetJson(REVIEW_NOTES_STORAGE_KEY, null);
+  const byPkg = {};
+  if (
+    !saved ||
+    typeof saved !== "object" ||
+    !saved.byPkg ||
+    typeof saved.byPkg !== "object"
+  ) {
+    return { byPkg };
+  }
+
+  for (const key of Object.keys(saved.byPkg)) {
+    if (!key || UNSAFE_PKG_KEYS.has(key)) continue;
+    const entry = saved.byPkg[key];
+    if (!entry || typeof entry !== "object" || !Array.isArray(entry.items)) {
+      continue;
+    }
+
+    const dedupedByLoc = new Map();
+    for (let i = 0; i < entry.items.length; i++) {
+      const norm = normalizeBookmarkRecord(entry.items[i], i);
+      if (!norm) continue;
+      dedupedByLoc.set(`${norm.file}:${norm.line}`, norm);
+      if (dedupedByLoc.size >= MAX_BOOKMARKS_PER_PKG) break;
+    }
+
+    if (dedupedByLoc.size === 0) continue;
+    const updatedAt = Number.isFinite(Number(entry.updatedAt))
+      ? Math.trunc(Number(entry.updatedAt))
+      : Date.now();
+    byPkg[key] = {
+      updatedAt,
+      items: sortBookmarks([...dedupedByLoc.values()]),
+    };
+  }
+
+  return { byPkg };
+}
+
+function pruneAndPersistReviewNotes(byPkg) {
+  const entries = [];
+  for (const key of Object.keys(byPkg)) {
+    if (!key || UNSAFE_PKG_KEYS.has(key)) continue;
+    const rec = byPkg[key];
+    if (!rec || !Array.isArray(rec.items) || rec.items.length === 0) continue;
+    entries.push([
+      key,
+      {
+        updatedAt: Number.isFinite(Number(rec.updatedAt))
+          ? Math.trunc(Number(rec.updatedAt))
+          : Date.now(),
+        items: sortBookmarks(rec.items).slice(0, MAX_BOOKMARKS_PER_PKG),
+      },
+    ]);
+  }
+
+  entries.sort((a, b) => b[1].updatedAt - a[1].updatedAt);
+  const kept = entries.slice(0, MAX_BOOKMARK_PACKAGES);
+  const pruned = {};
+  for (const [key, rec] of kept) {
+    pruned[key] = rec;
+  }
+
+  if (kept.length === 0) {
+    storageRemove(REVIEW_NOTES_STORAGE_KEY);
+  } else {
+    storageSetJson(REVIEW_NOTES_STORAGE_KEY, { byPkg: pruned });
+  }
+
+  return {
+    byPkg: pruned,
+    packageCount: kept.length,
+  };
+}
+
+function hydrateBookmarksForPackage(sha256) {
+  const { byPkg } = loadReviewNotesStore();
+  const packageCount = Object.keys(byPkg).length;
+  if (!sha256 || UNSAFE_PKG_KEYS.has(sha256) || !Object.hasOwn(byPkg, sha256)) {
+    return { activeBookmarks: [], savedBookmarkPackageCount: packageCount };
+  }
+  return {
+    activeBookmarks: [...byPkg[sha256].items],
+    savedBookmarkPackageCount: packageCount,
+  };
+}
+
+function loadInitialSavedBookmarkPackageCount() {
+  return Object.keys(loadReviewNotesStore().byPkg).length;
+}
+
+function nextReviewNotesTimestamp(byPkg) {
+  const latestTimestamp = Object.values(byPkg).reduce((latest, entry) => {
+    const updatedAt = Number(entry?.updatedAt);
+    return Number.isFinite(updatedAt) ? Math.max(latest, updatedAt) : latest;
+  }, 0);
+  return Math.max(Date.now(), latestTimestamp + 1);
+}
+
+function computeTokenStats(report, selectedPaths, activeBookmarks, exportOptions) {
+  if (!report) return EMPTY_TOKEN_STATS;
+  return estimateSelectedTokens(report, selectedPaths, {
+    bookmarks: activeBookmarks,
+    includeAnalystNotes: exportOptions?.includeAnalystNotes !== false,
+  });
 }
 
 function pickInitialActivePath(files) {
@@ -477,6 +648,9 @@ export const useWorkbenchStore = create((set, get) => ({
   openTabs: [],
   focusedPane: "editor", // "explorer" | "editor" | "triage"
   shortcutsModalOpen: false,
+  activeBookmarks: [],
+  savedBookmarkPackageCount: loadInitialSavedBookmarkPackageCount(),
+  paletteMode: null, // null | "files" | "symbols"
   globalSearchQuery: "",
   globalSearchOptions: { ...DEFAULT_GLOBAL_SEARCH_OPTIONS },
   globalSearchResults: null,
@@ -501,6 +675,8 @@ export const useWorkbenchStore = create((set, get) => ({
       globalSearchQuery: "",
       globalSearchResults: null,
       globalSearchError: null,
+      activeBookmarks: [],
+      paletteMode: null,
       openTabs: [],
       jumpBackStack: [],
       fileHashesByPath: {},
@@ -528,7 +704,14 @@ export const useWorkbenchStore = create((set, get) => ({
       if (runId !== activeRunCounter) return;
 
       const selectedPaths = computeCoreCustomSelection(report, ignoreGlobs);
-      const tokenStats = estimateSelectedTokens(report, selectedPaths);
+      const { activeBookmarks, savedBookmarkPackageCount } =
+        hydrateBookmarksForPackage(report.metadata?.sha256);
+      const tokenStats = computeTokenStats(
+        report,
+        selectedPaths,
+        activeBookmarks,
+        get().exportOptions
+      );
       const activePath = pickInitialActivePath(report.files);
       const defaultTab =
         report.flows.length > 0 || (report.flowChains?.length ?? 0) > 0
@@ -545,6 +728,9 @@ export const useWorkbenchStore = create((set, get) => ({
         error: null,
         selectedPaths,
         tokenStats,
+        activeBookmarks,
+        savedBookmarkPackageCount,
+        paletteMode: null,
         activePath,
         openTabs: activePath ? [{ path: activePath, pinned: false }] : [],
         activeViewMode: "canonical",
@@ -595,6 +781,8 @@ export const useWorkbenchStore = create((set, get) => ({
       globalSearchQuery: "",
       globalSearchResults: null,
       globalSearchError: null,
+      activeBookmarks: [],
+      paletteMode: null,
       openTabs: [],
       jumpBackStack: [],
       fileHashesByPath: {},
@@ -619,7 +807,14 @@ export const useWorkbenchStore = create((set, get) => ({
       if (runId !== activeRunCounter) return;
 
       const selectedPaths = computeCoreCustomSelection(report, ignoreGlobs);
-      const tokenStats = estimateSelectedTokens(report, selectedPaths);
+      const { activeBookmarks, savedBookmarkPackageCount } =
+        hydrateBookmarksForPackage(report.metadata?.sha256);
+      const tokenStats = computeTokenStats(
+        report,
+        selectedPaths,
+        activeBookmarks,
+        get().exportOptions
+      );
       const activePath = pickInitialActivePath(report.files);
       const defaultTab =
         report.flows.length > 0 || (report.flowChains?.length ?? 0) > 0
@@ -636,6 +831,9 @@ export const useWorkbenchStore = create((set, get) => ({
         error: null,
         selectedPaths,
         tokenStats,
+        activeBookmarks,
+        savedBookmarkPackageCount,
+        paletteMode: null,
         activePath,
         openTabs: activePath ? [{ path: activePath, pinned: false }] : [],
         activeViewMode: "canonical",
@@ -680,6 +878,8 @@ export const useWorkbenchStore = create((set, get) => ({
       error: null,
       selectedPaths: new Set(),
       tokenStats: EMPTY_TOKEN_STATS,
+      activeBookmarks: [],
+      paletteMode: null,
       activePath: null,
       openTabs: [],
       codeFocusMode: false,
@@ -959,6 +1159,168 @@ export const useWorkbenchStore = create((set, get) => ({
     set((s) => ({ shortcutsModalOpen: !s.shortcutsModalOpen }));
   },
 
+  openPalette: (mode = "files") => {
+    if (!get().report) return;
+    const normalized = mode === "symbols" ? "symbols" : "files";
+    set({ paletteMode: normalized });
+  },
+
+  closePalette: () => {
+    if (get().paletteMode !== null) {
+      set({ paletteMode: null });
+    }
+  },
+
+  upsertBookmark: ({
+    file,
+    line,
+    tag = "suspicious",
+    note = "",
+    snippet = "",
+  } = {}) => {
+    const { report, selectedPaths, exportOptions } = get();
+    const sha256 = report?.metadata?.sha256;
+    const cleanFile = typeof file === "string" ? file.trim() : "";
+    if (!report || !sha256 || UNSAFE_PKG_KEYS.has(sha256) || !cleanFile) {
+      return { ok: false, reason: "invalid_target" };
+    }
+
+    const safeLine = normalizeSafeLine(line);
+    const cleanTag = sanitizeBookmarkTag(tag);
+    const cleanNote = sanitizeBookmarkNote(note);
+    const cleanSnippet = sanitizeBookmarkSnippet(snippet);
+
+    const { byPkg } = loadReviewNotesStore();
+    const existingItems = Object.hasOwn(byPkg, sha256)
+      ? [...byPkg[sha256].items]
+      : [];
+
+    const existingIdx = existingItems.findIndex(
+      (item) => item.file === cleanFile && item.line === safeLine
+    );
+
+    const now = Date.now();
+    const updatedAt = nextReviewNotesTimestamp(byPkg);
+    let savedBookmark;
+
+    if (existingIdx !== -1) {
+      const prev = existingItems[existingIdx];
+      savedBookmark = {
+        ...prev,
+        tag: cleanTag,
+        note: cleanNote,
+        snippet: cleanSnippet || prev.snippet || "",
+      };
+      existingItems[existingIdx] = savedBookmark;
+    } else {
+      if (existingItems.length >= MAX_BOOKMARKS_PER_PKG) {
+        return { ok: false, reason: "limit_reached" };
+      }
+      savedBookmark = {
+        id: `bm_${now}_${Math.random().toString(36).slice(2, 8)}`,
+        file: cleanFile,
+        line: safeLine,
+        tag: cleanTag,
+        note: cleanNote,
+        snippet: cleanSnippet,
+        createdAt: now,
+      };
+      existingItems.push(savedBookmark);
+    }
+
+    const sortedItems = sortBookmarks(existingItems);
+    byPkg[sha256] = {
+      updatedAt,
+      items: sortedItems,
+    };
+
+    const { packageCount } = pruneAndPersistReviewNotes(byPkg);
+    const tokenStats = computeTokenStats(
+      report,
+      selectedPaths,
+      sortedItems,
+      exportOptions
+    );
+
+    set({
+      activeBookmarks: sortedItems,
+      savedBookmarkPackageCount: packageCount,
+      tokenStats,
+    });
+
+    return { ok: true, bookmark: savedBookmark };
+  },
+
+  removeBookmark: (id) => {
+    const { report, selectedPaths, exportOptions } = get();
+    const sha256 = report?.metadata?.sha256;
+    if (!report || !sha256 || UNSAFE_PKG_KEYS.has(sha256) || !id) return;
+
+    const { byPkg } = loadReviewNotesStore();
+    if (!Object.hasOwn(byPkg, sha256)) return;
+
+    const remaining = byPkg[sha256].items.filter((item) => item.id !== id);
+    if (remaining.length === 0) {
+      delete byPkg[sha256];
+    } else {
+      byPkg[sha256] = {
+        updatedAt: nextReviewNotesTimestamp(byPkg),
+        items: sortBookmarks(remaining),
+      };
+    }
+
+    const { packageCount } = pruneAndPersistReviewNotes(byPkg);
+    const nextActive = Object.hasOwn(byPkg, sha256) ? byPkg[sha256].items : [];
+    const tokenStats = computeTokenStats(
+      report,
+      selectedPaths,
+      nextActive,
+      exportOptions
+    );
+
+    set({
+      activeBookmarks: nextActive,
+      savedBookmarkPackageCount: packageCount,
+      tokenStats,
+    });
+  },
+
+  clearCurrentPackageBookmarks: () => {
+    const { report, selectedPaths, exportOptions } = get();
+    const sha256 = report?.metadata?.sha256;
+    if (!report || !sha256 || UNSAFE_PKG_KEYS.has(sha256)) return;
+
+    const { byPkg } = loadReviewNotesStore();
+    delete byPkg[sha256];
+    const { packageCount } = pruneAndPersistReviewNotes(byPkg);
+    const tokenStats = computeTokenStats(report, selectedPaths, [], exportOptions);
+
+    set({
+      activeBookmarks: [],
+      savedBookmarkPackageCount: packageCount,
+      tokenStats,
+    });
+  },
+
+  clearAllSavedBookmarks: () => {
+    const { report, selectedPaths, exportOptions } = get();
+    storageRemove(REVIEW_NOTES_STORAGE_KEY);
+    set({
+      activeBookmarks: [],
+      savedBookmarkPackageCount: 0,
+      ...(report
+        ? {
+            tokenStats: computeTokenStats(
+              report,
+              selectedPaths,
+              [],
+              exportOptions
+            ),
+          }
+        : {}),
+    });
+  },
+
   pushJumpHistory: (fromPath, fromLine) => {
     if (!fromPath) return;
     const { jumpBackStack } = get();
@@ -1234,9 +1596,11 @@ export const useWorkbenchStore = create((set, get) => ({
       }
 
       const updatedReport = applyFileUpdatedDelta(currentState.report, delta);
-      const tokenStats = estimateSelectedTokens(
+      const tokenStats = computeTokenStats(
         updatedReport,
-        currentState.selectedPaths
+        currentState.selectedPaths,
+        currentState.activeBookmarks,
+        currentState.exportOptions
       );
 
       set({
@@ -1280,9 +1644,11 @@ export const useWorkbenchStore = create((set, get) => ({
       }
 
       const updatedReport = applyFileUpdatedDelta(currentState.report, delta);
-      const tokenStats = estimateSelectedTokens(
+      const tokenStats = computeTokenStats(
         updatedReport,
-        currentState.selectedPaths
+        currentState.selectedPaths,
+        currentState.activeBookmarks,
+        currentState.exportOptions
       );
 
       set({
@@ -1627,7 +1993,7 @@ export const useWorkbenchStore = create((set, get) => ({
     const nextGlobs = String(value ?? "");
     storageSet(IGNORE_GLOBS_STORAGE_KEY, nextGlobs);
 
-    const { report, selectionRules } = get();
+    const { report, selectionRules, activeBookmarks, exportOptions } = get();
     if (!report) {
       set({ ignoreGlobs: nextGlobs });
       return;
@@ -1665,12 +2031,23 @@ export const useWorkbenchStore = create((set, get) => ({
       ignoreGlobs: nextGlobs,
       report: updatedReport,
       selectedPaths: nextSelected,
-      tokenStats: estimateSelectedTokens(updatedReport, nextSelected),
+      tokenStats: computeTokenStats(
+        updatedReport,
+        nextSelected,
+        activeBookmarks,
+        exportOptions
+      ),
     });
   },
 
   updateSelectionRules: (patch) => {
-    const { report, selectionRules, ignoreGlobs } = get();
+    const {
+      report,
+      selectionRules,
+      ignoreGlobs,
+      activeBookmarks,
+      exportOptions,
+    } = get();
     const nextRules = { ...selectionRules, ...patch };
     const parsedMax = Number(nextRules.maxKb);
     nextRules.maxKb =
@@ -1687,25 +2064,55 @@ export const useWorkbenchStore = create((set, get) => ({
     set({
       selectionRules: nextRules,
       selectedPaths: nextSelected,
-      tokenStats: estimateSelectedTokens(report, nextSelected),
+      tokenStats: computeTokenStats(
+        report,
+        nextSelected,
+        activeBookmarks,
+        exportOptions
+      ),
     });
   },
 
   updateExportOptions: (patch) => {
-    const current = get().exportOptions;
-    const next = sanitizeExportOptions(patch, current);
+    const { report, selectedPaths, activeBookmarks, exportOptions } = get();
+    const next = sanitizeExportOptions(patch, exportOptions);
     storageSetJson(EXPORT_OPTIONS_STORAGE_KEY, next);
-    set({ exportOptions: next });
+    set({
+      exportOptions: next,
+      ...(report
+        ? {
+            tokenStats: computeTokenStats(
+              report,
+              selectedPaths,
+              activeBookmarks,
+              next
+            ),
+          }
+        : {}),
+    });
   },
 
   resetExportOptions: () => {
+    const { report, selectedPaths, activeBookmarks } = get();
     const next = { ...DEFAULT_EXPORT_OPTIONS };
     storageSetJson(EXPORT_OPTIONS_STORAGE_KEY, next);
-    set({ exportOptions: next });
+    set({
+      exportOptions: next,
+      ...(report
+        ? {
+            tokenStats: computeTokenStats(
+              report,
+              selectedPaths,
+              activeBookmarks,
+              next
+            ),
+          }
+        : {}),
+    });
   },
 
   toggleFileSelection: (path) => {
-    const { report, selectedPaths } = get();
+    const { report, selectedPaths, activeBookmarks, exportOptions } = get();
     if (!report) return;
     const file = report.files.find((f) => f.path === path);
     if (!file || file.isBinary) return;
@@ -1719,12 +2126,12 @@ export const useWorkbenchStore = create((set, get) => ({
 
     set({
       selectedPaths: next,
-      tokenStats: estimateSelectedTokens(report, next),
+      tokenStats: computeTokenStats(report, next, activeBookmarks, exportOptions),
     });
   },
 
   setVisibleSelection: (paths, checked) => {
-    const { report, selectedPaths } = get();
+    const { report, selectedPaths, activeBookmarks, exportOptions } = get();
     if (!report || !Array.isArray(paths) || paths.length === 0) return;
 
     const nonBinarySet = new Set(
@@ -1743,12 +2150,12 @@ export const useWorkbenchStore = create((set, get) => ({
 
     set({
       selectedPaths: next,
-      tokenStats: estimateSelectedTokens(report, next),
+      tokenStats: computeTokenStats(report, next, activeBookmarks, exportOptions),
     });
   },
 
   selectCoreCustom: () => {
-    const { report, ignoreGlobs } = get();
+    const { report, ignoreGlobs, activeBookmarks, exportOptions } = get();
     const nextRules = { ...DEFAULT_SELECTION_RULES };
     storageSetJson(SELECTION_RULES_STORAGE_KEY, nextRules);
 
@@ -1761,12 +2168,12 @@ export const useWorkbenchStore = create((set, get) => ({
     set({
       selectionRules: nextRules,
       selectedPaths: next,
-      tokenStats: estimateSelectedTokens(report, next),
+      tokenStats: computeTokenStats(report, next, activeBookmarks, exportOptions),
     });
   },
 
   selectFlowsAndFindings: () => {
-    const { report } = get();
+    const { report, activeBookmarks, exportOptions } = get();
     if (!report) return;
 
     const nonBinaryPaths = new Set(
@@ -1795,12 +2202,12 @@ export const useWorkbenchStore = create((set, get) => ({
 
     set({
       selectedPaths: next,
-      tokenStats: estimateSelectedTokens(report, next),
+      tokenStats: computeTokenStats(report, next, activeBookmarks, exportOptions),
     });
   },
 
   selectAllText: () => {
-    const { report } = get();
+    const { report, activeBookmarks, exportOptions } = get();
     if (!report) return;
     const next = new Set();
     for (const file of report.files) {
@@ -1810,21 +2217,21 @@ export const useWorkbenchStore = create((set, get) => ({
     }
     set({
       selectedPaths: next,
-      tokenStats: estimateSelectedTokens(report, next),
+      tokenStats: computeTokenStats(report, next, activeBookmarks, exportOptions),
     });
   },
 
   selectNone: () => {
-    const { report } = get();
+    const { report, activeBookmarks, exportOptions } = get();
     const next = new Set();
     set({
       selectedPaths: next,
-      tokenStats: report ? estimateSelectedTokens(report, next) : EMPTY_TOKEN_STATS,
+      tokenStats: computeTokenStats(report, next, activeBookmarks, exportOptions),
     });
   },
 
   includeTrojanVendors: () => {
-    const { report, selectedPaths } = get();
+    const { report, selectedPaths, activeBookmarks, exportOptions } = get();
     if (!report) return;
 
     const next = new Set(selectedPaths);
@@ -1841,12 +2248,19 @@ export const useWorkbenchStore = create((set, get) => ({
     if (!added) return;
     set({
       selectedPaths: next,
-      tokenStats: estimateSelectedTokens(report, next),
+      tokenStats: computeTokenStats(report, next, activeBookmarks, exportOptions),
     });
   },
 
   buildChunkedXmlBundle: (overrideOptions = null) => {
-    const { report, selectedPaths, exportOptions, urlWatchlist, urlWhitelist } = get();
+    const {
+      report,
+      selectedPaths,
+      exportOptions,
+      urlWatchlist,
+      urlWhitelist,
+      activeBookmarks,
+    } = get();
     if (!report) return null;
 
     const merged = overrideOptions
@@ -1858,20 +2272,30 @@ export const useWorkbenchStore = create((set, get) => ({
       selectedPaths,
       watchlist: urlWatchlist,
       whitelist: urlWhitelist,
+      bookmarks: activeBookmarks,
     });
   },
 
   buildXmlBundle: () => {
-    const { report, selectedPaths, exportOptions, urlWatchlist, urlWhitelist } = get();
+    const {
+      report,
+      selectedPaths,
+      exportOptions,
+      urlWatchlist,
+      urlWhitelist,
+      activeBookmarks,
+    } = get();
     if (!report) return "";
     return exportGeminiXml(report, {
       selectedPaths,
       stripMediaB64: exportOptions.stripMediaB64,
       useCanonicalContent: exportOptions.useCanonicalContent,
       includeInfoFlows: exportOptions.includeInfoFlows,
+      includeAnalystNotes: exportOptions.includeAnalystNotes,
       promptPreset: exportOptions.promptPreset,
       watchlist: urlWatchlist,
       whitelist: urlWhitelist,
+      bookmarks: activeBookmarks,
     });
   },
 }));

@@ -6,6 +6,9 @@ const SHORTCUT_GROUPS = [
   {
     title: "Navigation & Code",
     items: [
+      { keys: ["Ctrl+P", "Ctrl+K"], desc: "Fuzzy File Finder" },
+      { keys: ["Ctrl+Shift+O", "@"], desc: "Symbol Outline (active file)" },
+      { keys: ["m"], desc: "Bookmark / Note current line" },
       { keys: ["Ctrl+Click", "Cmd+Click"], desc: "Go to definition, references, or flow target" },
       { keys: ["Alt+Left", "Alt+Right"], desc: "Jump history back / forward" },
       { keys: ["[", "]"], desc: "Previous / next flagged sink in file" },

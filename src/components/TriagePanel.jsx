@@ -4,6 +4,7 @@ import {
   TriangleAlert,
   Globe,
   Search,
+  Bookmark,
   Lock,
   X,
   Loader2,
@@ -77,6 +78,12 @@ const ENTRYPOINT_STATUS_STYLE = {
   INCLUDED: "wb-badge-success",
   SKIPPED: "wb-badge-medium",
   MISSING: "wb-badge-critical",
+};
+
+const BOOKMARK_TAG_BADGE = {
+  suspicious: "wb-badge-critical",
+  todo: "wb-badge-medium",
+  benign: "wb-badge-success",
 };
 
 const URL_CATEGORY_CARD_BORDER = {
@@ -296,6 +303,17 @@ export default function TriagePanel() {
   const toggleHideSafeUrls = useWorkbenchStore((s) => s.toggleHideSafeUrls);
   const auditPermission = useWorkbenchStore((s) => s.auditPermission);
   const clearPermissionAudit = useWorkbenchStore((s) => s.clearPermissionAudit);
+  const activeBookmarks = useWorkbenchStore((s) => s.activeBookmarks);
+  const savedBookmarkPackageCount = useWorkbenchStore(
+    (s) => s.savedBookmarkPackageCount
+  );
+  const removeBookmark = useWorkbenchStore((s) => s.removeBookmark);
+  const clearCurrentPackageBookmarks = useWorkbenchStore(
+    (s) => s.clearCurrentPackageBookmarks
+  );
+  const clearAllSavedBookmarks = useWorkbenchStore(
+    (s) => s.clearAllSavedBookmarks
+  );
 
   const [riskFilter, setRiskFilter] = useState("ALL");
   const [findingSevFilter, setFindingSevFilter] = useState("ALL");
@@ -303,6 +321,8 @@ export default function TriagePanel() {
   const [urlCategoryFilter, setUrlCategoryFilter] = useState("all");
   const [copiedUrlKey, setCopiedUrlKey] = useState(null);
   const [entrypointsOpen, setEntrypointsOpen] = useState(false);
+  const [notesDrawerOpen, setNotesDrawerOpen] = useState(false);
+  const [notesTagFilter, setNotesTagFilter] = useState("ALL");
   const [manifestExpanded, setManifestExpanded] = useState(true);
   const [visibleLimit, setVisibleLimit] = useState(PAGE_SIZE);
 
@@ -379,6 +399,7 @@ export default function TriagePanel() {
     const onCloseOverlays = () => {
       setEntrypointsOpen(false);
       setListsDrawerOpen(false);
+      setNotesDrawerOpen(false);
     };
 
     window.addEventListener("crx-wb:focus-global-search", onFocusGlobalSearch);
@@ -532,6 +553,11 @@ export default function TriagePanel() {
     }
     return { total: manifestEntrypoints.length, missing, skipped };
   }, [manifestEntrypoints]);
+
+  const filteredBookmarks = useMemo(() => {
+    if (notesTagFilter === "ALL") return activeBookmarks;
+    return activeBookmarks.filter((bm) => bm.tag === notesTagFilter);
+  }, [activeBookmarks, notesTagFilter]);
 
   const permissions = meta?.permissions ?? [];
   const optionalPermissions = meta?.optionalPermissions ?? [];
@@ -796,7 +822,7 @@ export default function TriagePanel() {
       {/* Compact Collapsible Manifest Surface + Clickable Permission Pills + DNR + Entrypoints */}
       {meta && (
         <div className="shrink-0 border-b border-wb-border bg-wb-chrome px-2.5 py-1.5">
-          <div className="flex min-w-0 items-center justify-between gap-1.5">
+          <div className="flex min-w-0 flex-wrap items-center justify-between gap-1.5">
             <button
               type="button"
               onClick={() => setManifestExpanded((prev) => !prev)}
@@ -817,6 +843,25 @@ export default function TriagePanel() {
             </button>
 
             <div className="flex shrink-0 items-center gap-1.5">
+              <button
+                type="button"
+                onClick={() => setNotesDrawerOpen((prev) => !prev)}
+                className={`inline-flex items-center gap-1 rounded px-1.5 py-px font-mono text-[10px] font-semibold transition ${
+                  notesDrawerOpen || activeBookmarks.length > 0
+                    ? "wb-badge-purple hover:opacity-85"
+                    : "wb-badge-neutral hover:opacity-85"
+                }`}
+                title="Toggle Analyst Review Bookmarks & Notes drawer (shortcut: m in editor)"
+              >
+                <Bookmark className="h-2.5 w-2.5" />
+                <span>Notes ({activeBookmarks.length})</span>
+                {notesDrawerOpen ? (
+                  <ChevronUp className="h-3 w-3" />
+                ) : (
+                  <ChevronDown className="h-3 w-3" />
+                )}
+              </button>
+
               {entrypointStats.total > 0 && (
                 <button
                   type="button"
@@ -964,6 +1009,123 @@ export default function TriagePanel() {
                   </span>
                 </button>
               ))}
+            </div>
+          )}
+
+          {/* Collapsible Analyst Review Bookmarks & Notes Drawer */}
+          {notesDrawerOpen && (
+            <div className="mt-1.5 rounded border border-wb-border bg-wb-base p-2 text-xs">
+              <div className="mb-1.5 flex flex-wrap items-center justify-between gap-1">
+                <div className="flex flex-wrap gap-1">
+                  {[
+                    ["ALL", "All"],
+                    ["suspicious", "suspicious"],
+                    ["todo", "todo"],
+                    ["benign", "benign"],
+                  ].map(([tagId, label]) => (
+                    <button
+                      key={tagId}
+                      type="button"
+                      onClick={() => setNotesTagFilter(tagId)}
+                      className={`rounded px-1.5 py-px font-mono text-[10px] font-semibold transition ${
+                        notesTagFilter === tagId
+                          ? "bg-wb-accent text-white"
+                          : "border border-wb-border bg-wb-surface text-wb-text-secondary hover:bg-wb-elevated hover:text-wb-text"
+                      }`}
+                    >
+                      {label}
+                    </button>
+                  ))}
+                </div>
+
+                <span className="font-mono text-[9px] text-wb-text-muted">
+                  Press <kbd className="rounded border border-wb-border px-1">m</kbd> in code
+                </span>
+              </div>
+
+              <div className="max-h-48 overflow-y-auto">
+                {filteredBookmarks.length === 0 ? (
+                  <div className="py-3 text-center font-mono text-[10px] text-wb-text-muted">
+                    {activeBookmarks.length === 0
+                      ? "No review notes saved for this extension yet."
+                      : `No notes tagged "${notesTagFilter}".`}
+                  </div>
+                ) : (
+                  <div className="flex flex-col gap-1.5">
+                    {filteredBookmarks.map((bm) => (
+                      <div
+                        key={bm.id}
+                        className="rounded border border-wb-border-subtle bg-wb-panel p-1.5"
+                      >
+                        <div className="flex items-center gap-1.5">
+                          <span
+                            className={`shrink-0 rounded px-1 py-px font-mono text-[9px] font-bold uppercase ${
+                              BOOKMARK_TAG_BADGE[bm.tag] ||
+                              BOOKMARK_TAG_BADGE.suspicious
+                            }`}
+                          >
+                            {bm.tag}
+                          </span>
+
+                          <button
+                            type="button"
+                            onClick={() => jumpToLocation(bm.file, bm.line)}
+                            title={`Jump to ${bm.file}:L${bm.line}`}
+                            className="min-w-0 flex-1 truncate text-left font-mono text-[10px] font-semibold text-wb-accent-text hover:underline"
+                          >
+                            {bm.file}:L{bm.line}
+                          </button>
+
+                          <button
+                            type="button"
+                            onClick={() => removeBookmark(bm.id)}
+                            title="Delete note"
+                            aria-label={`Delete note at ${bm.file}:${bm.line}`}
+                            className="shrink-0 rounded p-0.5 text-wb-text-muted transition-colors hover:bg-wb-surface hover:text-wb-danger-text"
+                          >
+                            <X className="h-3 w-3" />
+                          </button>
+                        </div>
+
+                        {bm.snippet && (
+                          <div className="mt-1 truncate rounded bg-wb-base px-1.5 py-0.5 font-mono text-[10px] text-wb-text-muted">
+                            {bm.snippet}
+                          </div>
+                        )}
+
+                        {bm.note && (
+                          <p className="mt-1 text-[11px] leading-snug whitespace-pre-wrap break-words text-wb-text-secondary">
+                            {bm.note}
+                          </p>
+                        )}
+                      </div>
+                    ))}
+                  </div>
+                )}
+              </div>
+
+              <div className="mt-2 flex flex-wrap items-center justify-between gap-1.5 border-t border-wb-border-subtle pt-1.5 font-mono text-[10px]">
+                <button
+                  type="button"
+                  disabled={activeBookmarks.length === 0}
+                  onClick={clearCurrentPackageBookmarks}
+                  className="inline-flex items-center gap-1 rounded border border-wb-border bg-wb-surface px-1.5 py-0.5 text-wb-danger-text transition-colors hover:bg-wb-elevated disabled:cursor-not-allowed disabled:opacity-40"
+                >
+                  <Trash2 className="h-2.5 w-2.5" />
+                  <span>Clear Package Notes</span>
+                </button>
+
+                <button
+                  type="button"
+                  disabled={savedBookmarkPackageCount === 0}
+                  onClick={clearAllSavedBookmarks}
+                  title="Quota relief: clear saved review notes across all stored packages"
+                  className="text-[10px] text-wb-text-muted transition-colors hover:text-wb-danger-text hover:underline disabled:cursor-not-allowed disabled:opacity-40"
+                >
+                  Clear All Saved ({savedBookmarkPackageCount}{" "}
+                  {savedBookmarkPackageCount === 1 ? "pkg" : "pkgs"})
+                </button>
+              </div>
             </div>
           )}
         </div>

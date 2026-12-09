@@ -14,6 +14,7 @@ import {
 import TopBar from "./components/TopBar.jsx";
 import StatusBar from "./components/StatusBar.jsx";
 import ShortcutsModal from "./components/ShortcutsModal.jsx";
+import CommandPalette from "./components/CommandPalette.jsx";
 import PackageExplorer from "./components/PackageExplorer.jsx";
 import CodeViewer from "./components/CodeViewer.jsx";
 import TriagePanel from "./components/TriagePanel.jsx";
@@ -621,6 +622,32 @@ export default function App() {
 
       if (!store.report) return;
 
+      const key = e.key.toLowerCase();
+
+      // Ctrl+P / Ctrl+K -> Fuzzy File Finder (overrides Chrome Print & Omnibox)
+      if (
+        (e.ctrlKey || e.metaKey) &&
+        !e.shiftKey &&
+        !e.altKey &&
+        (key === "p" || key === "k")
+      ) {
+        e.preventDefault();
+        store.openPalette("files");
+        return;
+      }
+
+      // Ctrl+Shift+O -> Symbol Outline (overrides Chrome Bookmark Manager)
+      if (
+        (e.ctrlKey || e.metaKey) &&
+        e.shiftKey &&
+        !e.altKey &&
+        key === "o"
+      ) {
+        e.preventDefault();
+        store.openPalette("symbols");
+        return;
+      }
+
       // Alt+Z -> Toggle Fullscreen / Code Focus Mode
       if (
         e.altKey &&
@@ -744,6 +771,12 @@ export default function App() {
             detail: { delta: e.key === "[" ? -1 : 1 },
           })
         );
+        return;
+      }
+
+      if (e.key === "m") {
+        e.preventDefault();
+        window.dispatchEvent(new CustomEvent("charlotte:toggle-bookmark"));
         return;
       }
 
@@ -1143,6 +1176,7 @@ export default function App() {
 
       <StatusBar />
       <ShortcutsModal />
+      <CommandPalette />
     </div>
   );
 }

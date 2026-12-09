@@ -16,6 +16,7 @@ import {
   gutter,
   highlightActiveLine,
   highlightActiveLineGutter,
+  highlightSpecialChars,
   keymap,
   lineNumbers,
 } from "@codemirror/view";
@@ -73,13 +74,19 @@ import {
   Hash,
   Maximize2,
   Minimize2,
+  Bookmark,
+  Trash2,
 } from "lucide-react";
 import { hasUltraLongLine } from "../engine/astNormalizer.js";
 import {
   SYMBOL_INDEX_LIMITS,
   findSymbolAtOffset,
 } from "../engine/symbolIndexer.js";
-import { useWorkbenchStore } from "../store/useWorkbenchStore.js";
+import {
+  useWorkbenchStore,
+  MAX_NOTE_CHARS,
+  MAX_SNIPPET_CHARS,
+} from "../store/useWorkbenchStore.js";
 import { getContextTooltip } from "../utils/contextMeta.js";
 import BinaryForensicCard from "./BinaryForensicCard.jsx";
 
@@ -90,8 +97,15 @@ const SEARCH_COUNT_DEBOUNCE_THRESHOLD = 100_000;
 const SEARCH_COUNT_DEBOUNCE_MS = 120;
 const SEARCH_COUNT_CAP = 1000;
 const CURSOR_THROTTLE_MS = 80;
-const POPOVER_WIDTH_PX = 360;
-const POPOVER_FLIP_THRESHOLD_PX = 230;
+const POPOVER_WIDTH_PX = 380;
+const POPOVER_FLIP_THRESHOLD_PX = 320;
+const LARGE_FILE_GUARD_BYTES = 1_200_000;
+const RISK_RAIL_BUCKETS = 130;
+const FLOW_PREVIEW_COUNTERPART_LIMIT = 3;
+const FLOW_PREVIEW_LINE_CHARS = 90;
+
+const TROJAN_SPECIAL_CHARS_RE =
+  /[\u202A-\u202E\u2066-\u2069\u200E\u200F\u061C\u200B-\u200D\uFEFF]/;
 
 const BRIDGE_API_CALLEES = new Set([
   "sendMessage",
@@ -158,6 +172,19 @@ const CONTEXT_BADGE_CLASSES = {
   UNKNOWN: "wb-ctx-unknown",
 };
 
+const BOOKMARK_TAGS = [
+  { id: "suspicious", label: "Suspicious", activeClass: "wb-badge-critical" },
+  { id: "todo", label: "TODO", activeClass: "wb-badge-medium" },
+  { id: "benign", label: "Benign", activeClass: "wb-badge-success" },
+];
+
+const RISK_TICK_PRIORITY = {
+  flow: 1,
+  bookmark: 2,
+  sink: 3,
+  critical: 4,
+};
+
 const charlotteLightTheme = EditorView.theme(
   {
     "&": {
@@ -205,6 +232,30 @@ const charlotteLightExtension = [
   charlotteLightTheme,
   syntaxHighlighting(defaultHighlightStyle, { fallback: true }),
 ];
+
+/**
+ * Pure-DOM renderer for Trojan-Source bidi & zero-width Unicode badges (zero innerHTML).
+ */
+function renderSpecialCharBadge(code, desc) {
+  const hex = Number(code).toString(16).toUpperCase().padStart(4, "0");
+  const label = desc || `Hidden Unicode U+${hex}`;
+  const span = document.createElement("span");
+  span.className = "cm-special-char-badge";
+  span.textContent = `[U+${hex}]`;
+  span.title = label;
+  span.setAttribute("aria-label", label);
+  return span;
+}
+
+const specialCharsExtension = highlightSpecialChars({
+  addSpecialChars: TROJAN_SPECIAL_CHARS_RE,
+  render: renderSpecialCharBadge,
+});
+
+function buildLargeFileExtensions(isLargeOrUltraLong) {
+  if (isLargeOrUltraLong) return [];
+  return [foldGutter(), highlightSelectionMatches({ maxMatches: 200 })];
+}
 
 /**
  * Viewport-only visual indentation expander (2-space -> 4-space) preserving 100% exact
@@ -274,6 +325,7 @@ const setHighlightsEffect = StateEffect.define();
 const setFlowGutterEffect = StateEffect.define();
 const wrapCompartment = new Compartment();
 const flowGutterCompartment = new Compartment();
+const largeFileCompartment = new Compartment();
 const themeCompartment = new Compartment();
 const indentCompartment = new Compartment();
 const fontSizeCompartment = new Compartment();
@@ -332,6 +384,77 @@ async function copyTextSafe(text) {
   }
   document.body.removeChild(textarea);
   return ok;
+}
+
+function countLinesFast(text) {
+  if (!text) return 1;
+  let count = 1;
+  for (let i = 0; i < text.length; i++) {
+    if (text.charCodeAt(i) === 10) count += 1;
+  }
+  return count;
+}
+
+/**
+ * Zero-RPC in-memory extraction of [targetLine - 1, targetLine, targetLine + 1],
+ * truncated to 90 chars per line so unformatted/minified code never blows out popover width.
+ */
+function extractTargetCodePreview(filesByPath, filePath, targetLine) {
+  const file = filesByPath.get(filePath);
+  if (
+    !file ||
+    file.isBinary ||
+    typeof file.content !== "string" ||
+    file.content.length === 0
+  ) {
+    return null;
+  }
+
+  const text = file.content;
+  const safeTarget = Math.max(
+    1,
+    Number.isFinite(Number(targetLine)) ? Math.trunc(Number(targetLine)) : 1
+  );
+  const startLine = Math.max(1, safeTarget - 1);
+  const endLine = safeTarget + 1;
+  const rows = [];
+
+  let currentLine = 1;
+  let lineStart = 0;
+  const len = text.length;
+
+  while (currentLine <= endLine && lineStart <= len) {
+    const nlIdx = text.indexOf("\n", lineStart);
+    const lineEnd = nlIdx === -1 ? len : nlIdx;
+
+    if (currentLine >= startLine) {
+      let raw = text.slice(lineStart, lineEnd);
+      if (raw.endsWith("\r")) raw = raw.slice(0, -1);
+      const textClamped =
+        raw.length > FLOW_PREVIEW_LINE_CHARS
+          ? `${raw.slice(0, FLOW_PREVIEW_LINE_CHARS - 1)}…`
+          : raw;
+      rows.push({
+        lineNum: currentLine,
+        text: textClamped,
+        isTarget: currentLine === safeTarget,
+      });
+    }
+
+    if (nlIdx === -1) break;
+    lineStart = nlIdx + 1;
+    currentLine += 1;
+  }
+
+  return rows.length > 0 ? rows : null;
+}
+
+function sanitizeLineSnippet(lineText) {
+  return String(lineText ?? "")
+    .replace(/[\r\n\t]+/g, " ")
+    .replace(/\s+/g, " ")
+    .trim()
+    .slice(0, MAX_SNIPPET_CHARS);
 }
 
 /**
@@ -902,6 +1025,7 @@ function createReadOnlyState(
   filePath,
   enableWrap,
   enableFlowGutter,
+  isLargeFileGuard,
   theme,
   indentSize,
   fontSize,
@@ -919,15 +1043,15 @@ function createReadOnlyState(
       indentCompartment.of(
         indentSize === 4 ? fourSpaceVisualIndentPlugin : []
       ),
+      specialCharsExtension,
       lineNumbers(),
       sinkGutterExtension,
       flowGutterCompartment.of(enableFlowGutter ? flowGutterExtension : []),
-      foldGutter(),
+      largeFileCompartment.of(buildLargeFileExtensions(isLargeFileGuard)),
       drawSelection(),
       highlightActiveLine(),
       highlightActiveLineGutter(),
       bracketMatching(),
-      highlightSelectionMatches(),
       search({ top: true, createPanel: createCustomSearchPanel }),
       keymap.of([...searchKeymap, ...foldKeymap, ...defaultKeymap]),
       wrapCompartment.of(enableWrap ? EditorView.lineWrapping : []),
@@ -1110,6 +1234,7 @@ export default function CodeViewer() {
   const jumpTarget = useWorkbenchStore((s) => s.jumpTarget);
   const jumpBackCount = useWorkbenchStore((s) => s.jumpBackStack.length);
   const jumpForwardCount = useWorkbenchStore((s) => s.jumpForwardStack.length);
+  const activeBookmarks = useWorkbenchStore((s) => s.activeBookmarks);
   const cachedActiveHash = useWorkbenchStore((s) =>
     s.activePath ? s.fileHashesByPath[s.activePath] || null : null
   );
@@ -1124,6 +1249,8 @@ export default function CodeViewer() {
   const navigateJumpForward = useWorkbenchStore((s) => s.navigateJumpForward);
   const fetchFileSymbols = useWorkbenchStore((s) => s.fetchFileSymbols);
   const computeFileSha256 = useWorkbenchStore((s) => s.computeFileSha256);
+  const upsertBookmark = useWorkbenchStore((s) => s.upsertBookmark);
+  const removeBookmark = useWorkbenchStore((s) => s.removeBookmark);
   const setActiveViewMode = useWorkbenchStore((s) => s.setActiveViewMode);
   const toggleWordWrap = useWorkbenchStore((s) => s.toggleWordWrap);
   const normalizeActiveFile = useWorkbenchStore((s) => s.normalizeActiveFile);
@@ -1141,9 +1268,13 @@ export default function CodeViewer() {
   const [activeSinkIndex, setActiveSinkIndex] = useState(-1);
   const [wrapNotice, setWrapNotice] = useState(null);
   const [navPopover, setNavPopover] = useState(null);
+  const [bookmarkComposer, setBookmarkComposer] = useState(null);
+  const [bookmarkNotice, setBookmarkNotice] = useState(null);
 
   const editorHostRef = useRef(null);
   const popoverRef = useRef(null);
+  const bookmarkNoteInputRef = useRef(null);
+  const bookmarkNoticeTimerRef = useRef(null);
   const tabStripRef = useRef(null);
   const activeTabRef = useRef(null);
   const viewRef = useRef(null);
@@ -1162,14 +1293,29 @@ export default function CodeViewer() {
   const onCtrlClickRef = useRef(null);
   const cursorReporterRef = useRef(null);
 
+  const filesByPath = useMemo(() => {
+    const map = new Map();
+    for (const f of report?.files ?? []) {
+      map.set(f.path, f);
+    }
+    return map;
+  }, [report?.files]);
+
   const activeFile = useMemo(() => {
-    if (!report || !activePath) return null;
-    return report.files.find((f) => f.path === activePath) ?? null;
-  }, [report, activePath]);
+    if (!activePath) return null;
+    return filesByPath.get(activePath) ?? null;
+  }, [filesByPath, activePath]);
 
   const resolvedActiveSha256 = activeFile
     ? activeFile.sha256 || cachedActiveHash || null
     : null;
+
+  const fileBookmarks = useMemo(() => {
+    if (!activeFile || !Array.isArray(activeBookmarks) || activeBookmarks.length === 0) {
+      return [];
+    }
+    return activeBookmarks.filter((bm) => bm.file === activeFile.path);
+  }, [activeFile, activeBookmarks]);
 
   // Count duplicate basenames across openTabs for disambiguation
   const duplicateBasenames = useMemo(() => {
@@ -1425,12 +1571,94 @@ export default function CodeViewer() {
     [showCodeEditor, displayedContent]
   );
 
+  const isLargeFileGuard = Boolean(
+    showCodeEditor &&
+      (displayedContent.length > LARGE_FILE_GUARD_BYTES || ultraLongLine)
+  );
+
   const effectiveWordWrap = wordWrap && !ultraLongLine;
 
   const showFlowGutter = Boolean(
     showCodeEditor &&
       effectiveViewMode === "canonical" &&
       fileFlowTargetsByLine.size > 0
+  );
+
+  // Coalesce sinks, findings, bookmarks, and flow lines into 130 vertical buckets for the Risk-Tick Rail
+  const riskTicks = useMemo(() => {
+    if (!showCodeEditor || effectiveViewMode !== "canonical" || !activeFile) {
+      return [];
+    }
+
+    const totalLines = countLinesFast(displayedContent);
+    const buckets = new Map();
+
+    const record = (rawLine, type, label) => {
+      const line = clampLine(rawLine, totalLines);
+      const bucket = Math.min(
+        RISK_RAIL_BUCKETS - 1,
+        Math.max(
+          0,
+          Math.floor(((line - 1) / Math.max(1, totalLines)) * RISK_RAIL_BUCKETS)
+        )
+      );
+      const prio = RISK_TICK_PRIORITY[type] ?? 0;
+      const existing = buckets.get(bucket);
+      if (!existing || prio > existing.priority) {
+        buckets.set(bucket, { bucket, line, type, label, priority: prio });
+      }
+    };
+
+    for (const sink of activeFile.sinks ?? []) {
+      const isCrit =
+        sink.category === "RHC/EVAL" || sink.severity === "CRITICAL";
+      record(
+        sink.line,
+        isCrit ? "critical" : "sink",
+        `[${sink.category}] ${sink.label}`
+      );
+    }
+
+    for (const finding of activeFindings) {
+      const isCrit =
+        finding.severity === "CRITICAL" || finding.severity === "HIGH";
+      record(
+        finding.line,
+        isCrit ? "critical" : "sink",
+        `[${finding.severity}] ${finding.ruleId}`
+      );
+    }
+
+    for (const bm of fileBookmarks) {
+      const preview = bm.note ? bm.note.slice(0, 48) : bm.tag;
+      record(bm.line, "bookmark", `Note (${bm.tag}): ${preview}`);
+    }
+
+    for (const [lineNum, targets] of fileFlowTargetsByLine.entries()) {
+      if (!targets || targets.length === 0) continue;
+      const first = targets[0];
+      record(
+        lineNum,
+        "flow",
+        targets.length === 1
+          ? `Flow -> ${first.targetFile}:L${first.targetLine}`
+          : `${targets.length} cross-context links`
+      );
+    }
+
+    return [...buckets.values()].sort((a, b) => a.bucket - b.bucket);
+  }, [
+    showCodeEditor,
+    effectiveViewMode,
+    activeFile,
+    displayedContent,
+    activeFindings,
+    fileBookmarks,
+    fileFlowTargetsByLine,
+  ]);
+
+  const showRiskTickRail = Boolean(
+    showCodeEditor && effectiveViewMode === "canonical" && riskTicks.length > 0
   );
 
   const deobfSummary = useMemo(
@@ -1481,6 +1709,27 @@ export default function CodeViewer() {
         activeFile.normalizationMode === "light-format" ||
         activeFile.forceScanned)
   );
+
+  const showTempBookmarkNotice = useCallback((message) => {
+    if (bookmarkNoticeTimerRef.current !== null) {
+      clearTimeout(bookmarkNoticeTimerRef.current);
+      bookmarkNoticeTimerRef.current = null;
+    }
+    setBookmarkNotice(message);
+    bookmarkNoticeTimerRef.current = setTimeout(() => {
+      bookmarkNoticeTimerRef.current = null;
+      setBookmarkNotice(null);
+    }, 3000);
+  }, []);
+
+  useEffect(() => {
+    return () => {
+      if (bookmarkNoticeTimerRef.current !== null) {
+        clearTimeout(bookmarkNoticeTimerRef.current);
+        bookmarkNoticeTimerRef.current = null;
+      }
+    };
+  }, []);
 
   // Throttled (~80ms) cursor emitter for StatusBar (never stored in Zustand)
   const emitCursorHidden = useCallback(() => {
@@ -1565,6 +1814,91 @@ export default function CodeViewer() {
     return view.state.doc.lineAt(view.state.selection.main.head).number;
   }, []);
 
+  const getCurrentCursorLineText = useCallback((lineNum) => {
+    const view = viewRef.current;
+    if (!view) return "";
+    const safeLine = clampLine(lineNum, view.state.doc.lines);
+    return view.state.doc.line(safeLine).text;
+  }, []);
+
+  const openBookmarkComposerForCurrentLine = useCallback(() => {
+    if (!showCodeEditor || !activeFile) return;
+
+    if (effectiveViewMode === "raw") {
+      setBookmarkComposer(null);
+      showTempBookmarkNotice(
+        "Switch to Formatted/Canonical view to bookmark lines."
+      );
+      return;
+    }
+
+    const line = getCurrentCursorLine();
+    const existing = fileBookmarks.find((bm) => bm.line === line) ?? null;
+    const liveSnippet = sanitizeLineSnippet(getCurrentCursorLineText(line));
+
+    setBookmarkComposer((prev) => {
+      if (prev && prev.file === activeFile.path && prev.line === line) {
+        return null;
+      }
+      return {
+        file: activeFile.path,
+        line,
+        existingId: existing?.id ?? null,
+        tag: existing?.tag ?? "suspicious",
+        note: existing?.note ?? "",
+        snippet: liveSnippet || existing?.snippet || "",
+        error: null,
+      };
+    });
+
+    requestAnimationFrame(() => {
+      bookmarkNoteInputRef.current?.focus();
+    });
+  }, [
+    showCodeEditor,
+    activeFile,
+    effectiveViewMode,
+    getCurrentCursorLine,
+    getCurrentCursorLineText,
+    fileBookmarks,
+    showTempBookmarkNotice,
+  ]);
+
+  const handleSaveBookmark = useCallback(
+    (e) => {
+      if (e) e.preventDefault();
+      if (!bookmarkComposer) return;
+
+      const res = upsertBookmark({
+        file: bookmarkComposer.file,
+        line: bookmarkComposer.line,
+        tag: bookmarkComposer.tag,
+        note: bookmarkComposer.note,
+        snippet: bookmarkComposer.snippet,
+      });
+
+      if (!res?.ok) {
+        const msg =
+          res?.reason === "limit_reached"
+            ? "Reached the 100-bookmark cap for this package. Remove an old note first."
+            : "Could not save bookmark for this line.";
+        setBookmarkComposer((prev) => (prev ? { ...prev, error: msg } : null));
+        return;
+      }
+
+      setBookmarkComposer(null);
+      viewRef.current?.focus();
+    },
+    [bookmarkComposer, upsertBookmark]
+  );
+
+  const handleDeleteBookmark = useCallback(() => {
+    if (!bookmarkComposer?.existingId) return;
+    removeBookmark(bookmarkComposer.existingId);
+    setBookmarkComposer(null);
+    viewRef.current?.focus();
+  }, [bookmarkComposer, removeBookmark]);
+
   const clearWrapNotice = () => {
     if (wrapTimerRef.current !== null) {
       clearTimeout(wrapTimerRef.current);
@@ -1591,6 +1925,8 @@ export default function CodeViewer() {
     setDismissedLongLineBanner(false);
     setActiveSinkIndex(-1);
     setNavPopover(null);
+    setBookmarkComposer(null);
+    setBookmarkNotice(null);
     sinkStepCursorRef.current = { path: activePath, index: -1 };
     clearWrapNotice();
   }, [activePath]);
@@ -1605,6 +1941,7 @@ export default function CodeViewer() {
     setCopiedFile(false);
     setDismissedLongLineBanner(false);
     setNavPopover(null);
+    setBookmarkComposer(null);
   }, [effectiveViewMode]);
 
   useEffect(() => {
@@ -1881,6 +2218,7 @@ export default function CodeViewer() {
     const onCloseOverlays = () => {
       setSinksDrawerOpen(false);
       setNavPopover(null);
+      setBookmarkComposer(null);
     };
     const onJumpHistory = (e) => {
       if (!activeFile) return;
@@ -1895,14 +2233,19 @@ export default function CodeViewer() {
         navigateJumpForward(activeFile.path, getCurrentCursorLine());
       }
     };
+    const onToggleBookmark = () => {
+      openBookmarkComposerForCurrentLine();
+    };
 
     window.addEventListener("crx-wb:step-sink", onStepSink);
     window.addEventListener("crx-wb:close-overlays", onCloseOverlays);
     window.addEventListener("charlotte:jump-history", onJumpHistory);
+    window.addEventListener("charlotte:toggle-bookmark", onToggleBookmark);
     return () => {
       window.removeEventListener("crx-wb:step-sink", onStepSink);
       window.removeEventListener("crx-wb:close-overlays", onCloseOverlays);
       window.removeEventListener("charlotte:jump-history", onJumpHistory);
+      window.removeEventListener("charlotte:toggle-bookmark", onToggleBookmark);
     };
   }, [
     activeStepList,
@@ -1912,6 +2255,7 @@ export default function CodeViewer() {
     navigateJumpBack,
     navigateJumpForward,
     getCurrentCursorLine,
+    openBookmarkComposerForCurrentLine,
   ]);
 
   // Mount / destroy CodeMirror cleanly under React 19 StrictMode
@@ -1923,6 +2267,7 @@ export default function CodeViewer() {
       state: createReadOnlyState(
         "",
         "",
+        false,
         false,
         false,
         st.theme,
@@ -1984,7 +2329,7 @@ export default function CodeViewer() {
     });
   }, [editorFontSize, showCodeEditor]);
 
-  // Synchronize document content, view mode, highlights, flow gutter, word-wrap, and jump scrolling
+  // Synchronize document content, view mode, highlights, large-file guard, flow gutter, word-wrap, and jump scrolling
   useEffect(() => {
     const view = viewRef.current;
     if (!view || !showCodeEditor || !activeFile) return;
@@ -2000,6 +2345,7 @@ export default function CodeViewer() {
         activeFile.path,
         effectiveWordWrap,
         showFlowGutter,
+        isLargeFileGuard,
         st.theme,
         st.editorIndentSize,
         st.editorFontSize,
@@ -2029,6 +2375,9 @@ export default function CodeViewer() {
     const effects = [
       wrapCompartment.reconfigure(
         effectiveWordWrap ? EditorView.lineWrapping : []
+      ),
+      largeFileCompartment.reconfigure(
+        buildLargeFileExtensions(isLargeFileGuard)
       ),
       flowGutterCompartment.reconfigure(
         showFlowGutter ? flowGutterExtension : []
@@ -2072,6 +2421,7 @@ export default function CodeViewer() {
     displayedContent,
     effectiveViewMode,
     effectiveWordWrap,
+    isLargeFileGuard,
     showFlowGutter,
     fileFlowTargetsByLine,
     jumpTarget,
@@ -2588,6 +2938,26 @@ export default function CodeViewer() {
             <div className="ml-auto flex shrink-0 items-center gap-1">
               <button
                 type="button"
+                onClick={openBookmarkComposerForCurrentLine}
+                title="Bookmark / annotate current line (m)"
+                aria-label="Bookmark current line"
+                className={`inline-flex shrink-0 items-center gap-1 rounded border px-1.5 py-0.5 text-[10px] font-medium transition-colors ${
+                  bookmarkComposer || fileBookmarks.length > 0
+                    ? "wb-badge-purple hover:opacity-85"
+                    : "border-wb-border bg-wb-surface text-wb-text-secondary hover:bg-wb-elevated hover:text-wb-text"
+                }`}
+              >
+                <Bookmark className="h-3 w-3" />
+                <span>Bookmark</span>
+                {fileBookmarks.length > 0 && (
+                  <span className="rounded bg-black/15 px-1 font-mono text-[9px] font-bold">
+                    {fileBookmarks.length}
+                  </span>
+                )}
+              </button>
+
+              <button
+                type="button"
                 disabled={hashingFileSha}
                 onClick={handleCopyOrComputeFileSha}
                 title={
@@ -2663,6 +3033,137 @@ export default function CodeViewer() {
           </div>
         )}
       </div>
+
+      {/* Inline Review Bookmark & Note Composer Bar */}
+      {showCodeEditor && bookmarkComposer && (
+        <form
+          onSubmit={handleSaveBookmark}
+          onKeyDown={(e) => {
+            if (e.key === "Escape") {
+              e.preventDefault();
+              e.stopPropagation();
+              setBookmarkComposer(null);
+              viewRef.current?.focus();
+            } else if ((e.ctrlKey || e.metaKey) && e.key === "Enter") {
+              e.preventDefault();
+              handleSaveBookmark();
+            }
+          }}
+          className="shrink-0 border-b border-wb-border bg-wb-panel px-2.5 py-2 text-xs"
+        >
+          <div className="mb-1.5 flex flex-wrap items-center justify-between gap-2">
+            <div className="flex min-w-0 items-center gap-1.5 font-mono text-[11px]">
+              <Bookmark className="h-3.5 w-3.5 shrink-0 text-purple-400" />
+              <span className="font-semibold text-wb-text">
+                {bookmarkComposer.existingId ? "Edit Note" : "Add Note"}
+              </span>
+              <span className="wb-badge-info rounded px-1.5 py-px text-[10px] font-bold">
+                L{bookmarkComposer.line}
+              </span>
+              {bookmarkComposer.snippet && (
+                <span
+                  title={bookmarkComposer.snippet}
+                  className="max-w-[320px] truncate text-[10px] text-wb-text-muted"
+                >
+                  {bookmarkComposer.snippet}
+                </span>
+              )}
+            </div>
+
+            <div className="flex shrink-0 items-center gap-1">
+              {BOOKMARK_TAGS.map((tagOpt) => {
+                const selected = bookmarkComposer.tag === tagOpt.id;
+                return (
+                  <button
+                    key={tagOpt.id}
+                    type="button"
+                    onClick={() =>
+                      setBookmarkComposer((prev) =>
+                        prev ? { ...prev, tag: tagOpt.id } : null
+                      )
+                    }
+                    className={`rounded px-1.5 py-0.5 font-mono text-[10px] font-semibold transition ${
+                      selected
+                        ? tagOpt.activeClass
+                        : "border border-wb-border bg-wb-surface text-wb-text-secondary hover:bg-wb-elevated hover:text-wb-text"
+                    }`}
+                  >
+                    {tagOpt.label}
+                  </button>
+                );
+              })}
+            </div>
+          </div>
+
+          <div className="flex items-start gap-1.5">
+            <textarea
+              ref={bookmarkNoteInputRef}
+              rows={2}
+              maxLength={MAX_NOTE_CHARS}
+              value={bookmarkComposer.note}
+              onChange={(e) =>
+                setBookmarkComposer((prev) =>
+                  prev ? { ...prev, note: e.target.value, error: null } : null
+                )
+              }
+              placeholder="Analyst review note (Ctrl+Enter to save, Esc to cancel)..."
+              className="min-w-0 flex-1 resize-y rounded border border-wb-border bg-wb-base px-2 py-1 font-mono text-[11px] text-wb-text placeholder-wb-text-muted outline-none focus:border-wb-accent"
+            />
+
+            <div className="flex shrink-0 flex-col gap-1">
+              <button
+                type="submit"
+                className="rounded bg-wb-accent px-2.5 py-1 text-[11px] font-semibold text-white transition-opacity hover:opacity-90"
+              >
+                Save
+              </button>
+              <div className="flex items-center gap-1">
+                {bookmarkComposer.existingId && (
+                  <button
+                    type="button"
+                    onClick={handleDeleteBookmark}
+                    title="Delete bookmark"
+                    className="wb-badge-critical inline-flex items-center justify-center rounded px-1.5 py-0.5 text-[10px] font-semibold hover:opacity-85"
+                  >
+                    <Trash2 className="h-3 w-3" />
+                  </button>
+                )}
+                <button
+                  type="button"
+                  onClick={() => {
+                    setBookmarkComposer(null);
+                    viewRef.current?.focus();
+                  }}
+                  className="rounded border border-wb-border bg-wb-surface px-1.5 py-0.5 text-[10px] font-medium text-wb-text-secondary hover:bg-wb-elevated hover:text-wb-text"
+                >
+                  Cancel
+                </button>
+              </div>
+            </div>
+          </div>
+
+          {bookmarkComposer.error && (
+            <div className="mt-1 font-mono text-[10px] text-wb-danger-text">
+              {bookmarkComposer.error}
+            </div>
+          )}
+        </form>
+      )}
+
+      {/* Bookmark Raw-Mode Guard Toast */}
+      {bookmarkNotice && (
+        <div className="wb-banner-warn flex shrink-0 items-center justify-between gap-2 border-x-0 border-t-0 px-2.5 py-1 text-[11px]">
+          <span className="truncate">{bookmarkNotice}</span>
+          <button
+            type="button"
+            onClick={() => setBookmarkNotice(null)}
+            className="shrink-0 rounded p-0.5 transition-opacity hover:opacity-75"
+            title="Dismiss notice"
+          >
+            <X className="h-3.5 w-3.5" />
+          </button>
+        </div>
+      )}
 
       {/* Collapsible Category-Grouped Sinks Drawer */}
       {showCodeEditor && sinksDrawerOpen && sortedSinks.length > 0 && (
@@ -2900,10 +3401,32 @@ export default function CodeViewer() {
           </div>
         </div>
       ) : (
-        <div
-          ref={editorHostRef}
-          className="min-h-0 min-w-0 flex-1 overflow-hidden"
-        />
+        <div className="flex min-h-0 min-w-0 flex-1 overflow-hidden">
+          <div
+            ref={editorHostRef}
+            className="min-h-0 min-w-0 flex-1 overflow-hidden"
+          />
+          {showRiskTickRail && (
+            <div
+              aria-label="Risk, bookmark, and flow overview rail"
+              className="wb-risk-rail relative w-3 shrink-0 overflow-hidden select-none"
+            >
+              {riskTicks.map((tick) => (
+                <button
+                  key={tick.bucket}
+                  type="button"
+                  onClick={() => jumpFromEditor(activeFile.path, tick.line)}
+                  title={`L${tick.line} · ${tick.label}`}
+                  aria-label={`Jump to line ${tick.line}: ${tick.label}`}
+                  style={{
+                    top: `${(tick.bucket / RISK_RAIL_BUCKETS) * 100}%`,
+                  }}
+                  className={`wb-risk-tick wb-risk-tick-${tick.type}`}
+                />
+              ))}
+            </div>
+          )}
+        </div>
       )}
 
       {/* Anchored Symbol / Cross-Context Navigation Popover */}
@@ -2927,7 +3450,7 @@ export default function CodeViewer() {
             </button>
           </div>
 
-          <div className="max-h-60 overflow-auto p-1.5 text-xs">
+          <div className="max-h-80 overflow-y-auto p-1.5 text-xs">
             {navPopover.mode === "wrapper" && navPopover.symbolHit && (
               <div className="mb-2">
                 <div className="mb-1 px-1 text-[10px] font-semibold tracking-wider text-wb-text-muted uppercase">
@@ -3000,10 +3523,19 @@ export default function CodeViewer() {
                       Cross-Context Target(s) ({navPopover.flows.length})
                     </div>
                   )}
-                  <div className="flex flex-col gap-1">
+                  <div className="flex flex-col gap-1.5">
                     {navPopover.flows.map((flow, idx) => {
                       const riskClass =
                         RISK_BADGE_CLASSES[flow.risk] || "wb-badge-neutral";
+                      const previewLines =
+                        idx < FLOW_PREVIEW_COUNTERPART_LIMIT
+                          ? extractTargetCodePreview(
+                              filesByPath,
+                              flow.targetFile,
+                              flow.targetLine
+                            )
+                          : null;
+
                       return (
                         <button
                           key={`${flow.targetFile}-${flow.targetLine}-${idx}`}
@@ -3011,7 +3543,7 @@ export default function CodeViewer() {
                           onClick={() =>
                             jumpFromEditor(flow.targetFile, flow.targetLine)
                           }
-                          className="flex w-full flex-col gap-0.5 rounded border border-wb-border-subtle bg-wb-panel px-2 py-1.5 text-left hover:border-wb-accent hover:bg-wb-surface"
+                          className="flex w-full flex-col gap-1 rounded border border-wb-border-subtle bg-wb-panel px-2 py-1.5 text-left hover:border-wb-accent hover:bg-wb-surface"
                         >
                           <div className="flex items-center gap-1.5">
                             <span
@@ -3037,6 +3569,27 @@ export default function CodeViewer() {
                               </span>
                             )}
                           </div>
+                          {previewLines && (
+                            <div className="mt-0.5 w-full overflow-hidden rounded border border-wb-border-subtle bg-wb-base py-0.5 font-mono text-[10px] leading-tight">
+                              {previewLines.map((row) => (
+                                <div
+                                  key={row.lineNum}
+                                  className={`flex items-baseline gap-1.5 px-1.5 py-px ${
+                                    row.isTarget
+                                      ? "bg-wb-accent-soft text-wb-text font-semibold"
+                                      : "text-wb-text-muted"
+                                  }`}
+                                >
+                                  <span className="w-8 shrink-0 text-right text-[9px] opacity-75">
+                                    {row.lineNum}
+                                  </span>
+                                  <span className="min-w-0 flex-1 truncate whitespace-pre">
+                                    {row.text || " "}
+                                  </span>
+                                </div>
+                              ))}
+                            </div>
+                          )}
                         </button>
                       );
                     })}
@@ -3048,4 +3601,4 @@ export default function CodeViewer() {
       )}
     </section>
   );
-} 
+}
