@@ -103,6 +103,67 @@ function escapeXml(value) {
     .replace(/>/g, "&gt;");
 }
 
+export function escapeXmlText(value) {
+  return String(value ?? "")
+    .replace(/[\u0000-\u0008\u000B\u000C\u000E-\u001F\u007F]/g, "")
+    .replace(/&/g, "&amp;")
+    .replace(/</g, "&lt;")
+    .replace(/>/g, "&gt;")
+    .replace(/"/g, "&quot;")
+    .replace(/'/g, "&apos;")
+    .replace(/\]\]>/g, "]]&gt;");
+}
+
+function sanitizeSingleLineText(value, maxChars) {
+  const collapsed = String(value ?? "")
+    .replace(/[\u0000-\u0008\u000B\u000C\u000E-\u001F\u007F]/g, "")
+    .replace(/[\r\n\t]+/g, " ")
+    .replace(/\s+/g, " ")
+    .trim();
+  return maxChars > 0 ? collapsed.slice(0, maxChars) : collapsed;
+}
+
+export function buildAnalystNotesXml(bookmarks = []) {
+  if (!Array.isArray(bookmarks) || bookmarks.length === 0) {
+    return "";
+  }
+
+  const valid = [];
+  for (const item of bookmarks) {
+    if (!item || typeof item !== "object") continue;
+    const file = sanitizeSingleLineText(item.file, 512);
+    if (!file) continue;
+    const line = Math.max(
+      1,
+      Number.isFinite(Number(item.line)) ? Math.trunc(Number(item.line)) : 1
+    );
+    const tag =
+      item.tag === "benign" || item.tag === "todo" ? item.tag : "suspicious";
+    const snippet = sanitizeSingleLineText(item.snippet, 90);
+    const note = sanitizeSingleLineText(item.note, 1000);
+    valid.push({ file, line, tag, snippet, note });
+  }
+
+  if (valid.length === 0) {
+    return "";
+  }
+
+  const lines = [`  <analyst_notes count="${valid.length}">`];
+  for (const item of valid) {
+    const attrs = [
+      `file="${escapeXmlText(item.file)}"`,
+      `line="${item.line}"`,
+      `tag="${escapeXmlText(item.tag)}"`,
+    ];
+    if (item.snippet.length > 0) {
+      attrs.push(`snippet="${escapeXmlText(item.snippet)}"`);
+    }
+    lines.push(`    <note ${attrs.join(" ")}>${escapeXmlText(item.note)}</note>`);
+  }
+  lines.push(`  </analyst_notes>`);
+  return lines.join("\n");
+}
+
 function wrapCdata(content) {
   const safeContent = String(content ?? "").replace(/\]\]>/g, "]]]]><![CDATA[>");
   return `<![CDATA[\n${safeContent}\n]]>`;
@@ -133,7 +194,7 @@ export function estimateTokens(text) {
   return Math.ceil(String(text).length / CHARS_PER_TOKEN);
 }
 
-export function estimateSelectedTokens(report, selectedPaths) {
+export function estimateSelectedTokens(report, selectedPaths, extraOptions = {}) {
   if (!report || !Array.isArray(report.files)) {
     return { selectedCount: 0, totalChars: 0, approxTokens: 0 };
   }
@@ -149,11 +210,20 @@ export function estimateSelectedTokens(report, selectedPaths) {
     totalChars += Math.round(len * 1.06) + 140;
   }
 
+  const includeAnalystNotes = extraOptions?.includeAnalystNotes !== false;
+  const notesOverheadChars =
+    includeAnalystNotes &&
+    Array.isArray(extraOptions?.bookmarks) &&
+    extraOptions.bookmarks.length > 0
+      ? buildAnalystNotesXml(extraOptions.bookmarks).length
+      : 0;
+
   const headerOverheadChars =
     1400 +
     (report.files?.length ?? 0) * 95 +
     (report.flows?.length ?? 0) * 280 +
-    (report.findings?.length ?? 0) * 200;
+    (report.findings?.length ?? 0) * 200 +
+    notesOverheadChars;
 
   const grandTotalChars = selectedCount > 0 ? totalChars + headerOverheadChars : 0;
 
@@ -269,6 +339,8 @@ function buildPreambleXml(report, selectedSet, dnrRuleSet, options = {}) {
     watchlist = [],
     whitelist = [],
     includeInfoFlows = false,
+    bookmarks = [],
+    includeAnalystNotes = true,
   } = options;
   const meta = report.metadata ?? {};
   const files = report.files ?? [];
@@ -452,6 +524,14 @@ function buildPreambleXml(report, selectedSet, dnrRuleSet, options = {}) {
     );
   }
   out.push(`  </security_findings>`);
+
+  // 5b. Analyst Review Notes (optional)
+  if (includeAnalystNotes) {
+    const analystNotesXml = buildAnalystNotesXml(bookmarks);
+    if (analystNotesXml) {
+      out.push(analystNotesXml);
+    }
+  }
 
   // 6. Binary & WASM Assets
   out.push(`  <binary_assets count="${binaryFiles.length}">`);
@@ -658,6 +738,8 @@ export function exportChunkedGeminiXml(report, options = {}) {
     stripMediaB64 = true,
     useCanonicalContent = true,
     includeInfoFlows = false,
+    includeAnalystNotes = true,
+    bookmarks = [],
     promptPreset = "none",
     watchlist = [],
     whitelist = [],
@@ -694,6 +776,8 @@ export function exportChunkedGeminiXml(report, options = {}) {
     watchlist,
     whitelist,
     includeInfoFlows: Boolean(includeInfoFlows),
+    bookmarks,
+    includeAnalystNotes: includeAnalystNotes !== false,
   });
   let strippedB64Count = 0;
 
@@ -883,9 +967,11 @@ export function exportGeminiXml(report, options = {}) {
     stripMediaB64: options.stripMediaB64 ?? false,
     useCanonicalContent: options.useCanonicalContent ?? true,
     includeInfoFlows: options.includeInfoFlows ?? false,
+    includeAnalystNotes: options.includeAnalystNotes ?? true,
     promptPreset: options.promptPreset ?? "none",
     watchlist: options.watchlist ?? [],
     whitelist: options.whitelist ?? [],
+    bookmarks: options.bookmarks ?? [],
   });
   return bundle.parts[0]?.content ?? "";
 }

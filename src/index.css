@@ -2,11 +2,270 @@
 
 :root {
   color-scheme: dark;
-  --wb-bg: #0b1120;
-  --wb-panel: #0f172a;
-  --wb-surface: #1e293b;
-  --wb-border: #263248;
+
+  /* Typography */
   --wb-mono: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, "Liberation Mono", monospace;
+
+  /* Surfaces & Borders (Dark — VS Code / Forgejo Calm) */
+  --wb-bg-base: #0b1120;
+  --wb-bg-chrome: #0f172a;
+  --wb-bg-panel: #111a2e;
+  --wb-bg-surface: #1e293b;
+  --wb-bg-elevated: #273449;
+  --wb-border: #263248;
+  --wb-border-subtle: #1b2538;
+
+  /* Text & Accents */
+  --wb-text-primary: #e2e8f0;
+  --wb-text-secondary: #94a3b8;
+  --wb-text-muted: #64748b;
+  --wb-accent: #0284c7;
+  --wb-accent-soft: rgba(56, 189, 248, 0.14);
+  --wb-accent-text: #7dd3fc;
+  --wb-danger-text: #f87171;
+  --wb-mark-bg: rgba(250, 204, 21, 0.28);
+  --wb-mark-text: #fef08a;
+  --wb-focus-ring: #38bdf8;
+
+  /* Scrollbars & Raster Checkerboard */
+  --wb-scroll-track: #0b1120;
+  --wb-scroll-thumb: #334155;
+  --wb-scroll-thumb-hover: #475569;
+  --wb-checker-a: #162033;
+  --wb-checker-b: #0e1627;
+
+  /* CodeMirror Semantic Tokens */
+  --cm-editor-bg: #0b1120;
+  --cm-gutter-bg: #0f172a;
+  --cm-gutter-text: #64748b;
+  --cm-sink-bg: rgba(249, 115, 22, 0.14);
+  --cm-sink-border: #f97316;
+  --cm-critical-bg: rgba(239, 68, 68, 0.18);
+  --cm-critical-border: #ef4444;
+  --cm-jump-bg: rgba(56, 189, 248, 0.25);
+  --cm-jump-border: #38bdf8;
+  --cm-flow-color: #22d3ee;
+  --cm-flow-hover-bg: rgba(34, 211, 238, 0.18);
+  --cm-flow-hover-color: #67e8f9;
+  --cm-flow-chain-color: #e879f9;
+  --cm-flow-chain-hover-bg: rgba(232, 121, 249, 0.2);
+  --cm-flow-chain-hover-color: #f5d0fe;
+
+  /* Semantic Badge Tokens (Dark) */
+  --wb-badge-critical-bg: rgba(239, 68, 68, 0.16);
+  --wb-badge-critical-border: rgba(248, 113, 113, 0.42);
+  --wb-badge-critical-text: #fca5a5;
+
+  --wb-badge-high-bg: rgba(249, 115, 22, 0.16);
+  --wb-badge-high-border: rgba(251, 146, 60, 0.42);
+  --wb-badge-high-text: #fdba74;
+
+  --wb-badge-medium-bg: rgba(245, 158, 11, 0.16);
+  --wb-badge-medium-border: rgba(251, 191, 36, 0.4);
+  --wb-badge-medium-text: #fcd34d;
+
+  --wb-badge-info-bg: rgba(14, 165, 233, 0.16);
+  --wb-badge-info-border: rgba(56, 189, 248, 0.4);
+  --wb-badge-info-text: #7dd3fc;
+
+  --wb-badge-success-bg: rgba(16, 185, 129, 0.16);
+  --wb-badge-success-border: rgba(52, 211, 153, 0.4);
+  --wb-badge-success-text: #6ee7b7;
+
+  --wb-badge-purple-bg: rgba(168, 85, 247, 0.16);
+  --wb-badge-purple-border: rgba(192, 132, 252, 0.42);
+  --wb-badge-purple-text: #d8b4fe;
+
+  --wb-badge-neutral-bg: rgba(148, 163, 184, 0.12);
+  --wb-badge-neutral-border: rgba(148, 163, 184, 0.3);
+  --wb-badge-neutral-text: #cbd5e1;
+
+  /* Execution Context Pill Tokens (Dark) */
+  --wb-ctx-sw-bg: rgba(139, 92, 246, 0.18);
+  --wb-ctx-sw-border: rgba(167, 139, 250, 0.42);
+  --wb-ctx-sw-text: #ddd6fe;
+
+  --wb-ctx-cs-main-bg: rgba(244, 63, 94, 0.18);
+  --wb-ctx-cs-main-border: rgba(251, 113, 133, 0.44);
+  --wb-ctx-cs-main-text: #fda4af;
+
+  --wb-ctx-cs-iso-bg: rgba(245, 158, 11, 0.16);
+  --wb-ctx-cs-iso-border: rgba(251, 191, 36, 0.42);
+  --wb-ctx-cs-iso-text: #fde68a;
+
+  --wb-ctx-ui-bg: rgba(14, 165, 233, 0.16);
+  --wb-ctx-ui-border: rgba(56, 189, 248, 0.42);
+  --wb-ctx-ui-text: #bae6fd;
+
+  --wb-ctx-offscreen-bg: rgba(20, 184, 166, 0.16);
+  --wb-ctx-offscreen-border: rgba(45, 212, 191, 0.42);
+  --wb-ctx-offscreen-text: #99f6e4;
+
+  --wb-ctx-sandbox-bg: rgba(217, 70, 239, 0.16);
+  --wb-ctx-sandbox-border: rgba(232, 121, 249, 0.42);
+  --wb-ctx-sandbox-text: #f5d0fe;
+
+  --wb-ctx-war-bg: rgba(234, 179, 8, 0.16);
+  --wb-ctx-war-border: rgba(250, 204, 21, 0.4);
+  --wb-ctx-war-text: #fef08a;
+
+  --wb-ctx-unknown-bg: rgba(100, 116, 139, 0.16);
+  --wb-ctx-unknown-border: rgba(148, 163, 184, 0.32);
+  --wb-ctx-unknown-text: #94a3b8;
+
+  /* Banner Tokens (Dark) */
+  --wb-banner-warn-bg: rgba(245, 158, 11, 0.12);
+  --wb-banner-warn-border: rgba(245, 158, 11, 0.36);
+  --wb-banner-warn-text: #fde68a;
+
+  --wb-banner-danger-bg: rgba(239, 68, 68, 0.13);
+  --wb-banner-danger-border: rgba(248, 113, 113, 0.4);
+  --wb-banner-danger-text: #fecaca;
+
+  --wb-banner-info-bg: rgba(14, 165, 233, 0.12);
+  --wb-banner-info-border: rgba(56, 189, 248, 0.36);
+  --wb-banner-info-text: #bae6fd;
+}
+
+:root[data-theme="light"] {
+  color-scheme: light;
+
+  /* Surfaces & Borders (Light — Forgejo Calm Daylight) */
+  --wb-bg-base: #ffffff;
+  --wb-bg-chrome: #f1f5f9;
+  --wb-bg-panel: #f8fafc;
+  --wb-bg-surface: #e2e8f0;
+  --wb-bg-elevated: #ffffff;
+  --wb-border: #cbd5e1;
+  --wb-border-subtle: #e2e8f0;
+
+  /* Text & Accents */
+  --wb-text-primary: #0f172a;
+  --wb-text-secondary: #475569;
+  --wb-text-muted: #64748b;
+  --wb-accent: #0284c7;
+  --wb-accent-soft: rgba(2, 132, 199, 0.12);
+  --wb-accent-text: #0369a1;
+  --wb-danger-text: #b91c1c;
+  --wb-mark-bg: #fef08a;
+  --wb-mark-text: #713f12;
+  --wb-focus-ring: #0284c7;
+
+  /* Scrollbars & Raster Checkerboard */
+  --wb-scroll-track: #f1f5f9;
+  --wb-scroll-thumb: #cbd5e1;
+  --wb-scroll-thumb-hover: #94a3b8;
+  --wb-checker-a: #e2e8f0;
+  --wb-checker-b: #f8fafc;
+
+  /* CodeMirror Semantic Tokens */
+  --cm-editor-bg: #ffffff;
+  --cm-gutter-bg: #f8fafc;
+  --cm-gutter-text: #64748b;
+  --cm-sink-bg: rgba(249, 115, 22, 0.11);
+  --cm-sink-border: #ea580c;
+  --cm-critical-bg: rgba(220, 38, 38, 0.11);
+  --cm-critical-border: #dc2626;
+  --cm-jump-bg: rgba(2, 132, 199, 0.16);
+  --cm-jump-border: #0284c7;
+  --cm-flow-color: #0891b2;
+  --cm-flow-hover-bg: rgba(8, 145, 178, 0.14);
+  --cm-flow-hover-color: #0e7490;
+  --cm-flow-chain-color: #a21caf;
+  --cm-flow-chain-hover-bg: rgba(162, 28, 175, 0.14);
+  --cm-flow-chain-hover-color: #86198f;
+
+  /* Semantic Badge Tokens (Light) */
+  --wb-badge-critical-bg: #fef2f2;
+  --wb-badge-critical-border: #fca5a5;
+  --wb-badge-critical-text: #b91c1c;
+
+  --wb-badge-high-bg: #fff7ed;
+  --wb-badge-high-border: #fdba74;
+  --wb-badge-high-text: #c2410c;
+
+  --wb-badge-medium-bg: #fffbeb;
+  --wb-badge-medium-border: #fcd34d;
+  --wb-badge-medium-text: #b45309;
+
+  --wb-badge-info-bg: #f0f9ff;
+  --wb-badge-info-border: #7dd3fc;
+  --wb-badge-info-text: #0369a1;
+
+  --wb-badge-success-bg: #ecfdf5;
+  --wb-badge-success-border: #6ee7b7;
+  --wb-badge-success-text: #047857;
+
+  --wb-badge-purple-bg: #faf5ff;
+  --wb-badge-purple-border: #d8b4fe;
+  --wb-badge-purple-text: #7e22ce;
+
+  --wb-badge-neutral-bg: #f1f5f9;
+  --wb-badge-neutral-border: #cbd5e1;
+  --wb-badge-neutral-text: #475569;
+
+  /* Execution Context Pill Tokens (Light) */
+  --wb-ctx-sw-bg: #f5f3ff;
+  --wb-ctx-sw-border: #c4b5fd;
+  --wb-ctx-sw-text: #6d28d9;
+
+  --wb-ctx-cs-main-bg: #fff1f2;
+  --wb-ctx-cs-main-border: #fda4af;
+  --wb-ctx-cs-main-text: #be123c;
+
+  --wb-ctx-cs-iso-bg: #fffbeb;
+  --wb-ctx-cs-iso-border: #fcd34d;
+  --wb-ctx-cs-iso-text: #b45309;
+
+  --wb-ctx-ui-bg: #f0f9ff;
+  --wb-ctx-ui-border: #7dd3fc;
+  --wb-ctx-ui-text: #0369a1;
+
+  --wb-ctx-offscreen-bg: #f0fdfa;
+  --wb-ctx-offscreen-border: #5eead4;
+  --wb-ctx-offscreen-text: #0f766e;
+
+  --wb-ctx-sandbox-bg: #fdf4ff;
+  --wb-ctx-sandbox-border: #f0abfc;
+  --wb-ctx-sandbox-text: #a21caf;
+
+  --wb-ctx-war-bg: #fefce8;
+  --wb-ctx-war-border: #fde047;
+  --wb-ctx-war-text: #a16207;
+
+  --wb-ctx-unknown-bg: #f1f5f9;
+  --wb-ctx-unknown-border: #cbd5e1;
+  --wb-ctx-unknown-text: #475569;
+
+  /* Banner Tokens (Light) */
+  --wb-banner-warn-bg: #fffbeb;
+  --wb-banner-warn-border: #fcd34d;
+  --wb-banner-warn-text: #92400e;
+
+  --wb-banner-danger-bg: #fef2f2;
+  --wb-banner-danger-border: #fca5a5;
+  --wb-banner-danger-text: #991b1b;
+
+  --wb-banner-info-bg: #f0f9ff;
+  --wb-banner-info-border: #7dd3fc;
+  --wb-banner-info-text: #075985;
+}
+
+@theme inline {
+  --color-wb-base: var(--wb-bg-base);
+  --color-wb-chrome: var(--wb-bg-chrome);
+  --color-wb-panel: var(--wb-bg-panel);
+  --color-wb-surface: var(--wb-bg-surface);
+  --color-wb-elevated: var(--wb-bg-elevated);
+  --color-wb-border: var(--wb-border);
+  --color-wb-border-subtle: var(--wb-border-subtle);
+  --color-wb-text: var(--wb-text-primary);
+  --color-wb-text-secondary: var(--wb-text-secondary);
+  --color-wb-text-muted: var(--wb-text-muted);
+  --color-wb-accent: var(--wb-accent);
+  --color-wb-accent-soft: var(--wb-accent-soft);
+  --color-wb-accent-text: var(--wb-accent-text);
+  --color-wb-danger-text: var(--wb-danger-text);
 }
 
 html,
@@ -16,42 +275,179 @@ body,
   width: 100%;
   margin: 0;
   padding: 0;
-  background-color: var(--wb-bg);
-  color: #e2e8f0;
+  background-color: var(--wb-bg-base);
+  color: var(--wb-text-primary);
 }
 
-/* Compact dark scrollbars across explorer, code viewer, and triage panes */
+/* Theme-aware thin 6px scrollbars across all panes */
 * {
   scrollbar-width: thin;
-  scrollbar-color: #334155 #0b1120;
+  scrollbar-color: var(--wb-scroll-thumb) var(--wb-scroll-track);
 }
 
 *::-webkit-scrollbar {
-  width: 8px;
-  height: 8px;
+  width: 6px;
+  height: 6px;
 }
 
 *::-webkit-scrollbar-track {
-  background: #0b1120;
+  background: var(--wb-scroll-track);
 }
 
 *::-webkit-scrollbar-thumb {
-  background-color: #334155;
-  border-radius: 4px;
-  border: 2px solid #0b1120;
+  background-color: var(--wb-scroll-thumb);
+  border-radius: 3px;
 }
 
 *::-webkit-scrollbar-thumb:hover {
-  background-color: #475569;
+  background-color: var(--wb-scroll-thumb-hover);
 }
 
-/* CodeMirror 6 layout & security highlight decorations */
+/* Search highlight mark */
+mark,
+.wb-mark {
+  background-color: var(--wb-mark-bg);
+  color: var(--wb-mark-text);
+  border-radius: 2px;
+  padding: 0 2px;
+}
+
+/* Semantic Severity / Status Pills */
+.wb-badge-critical {
+  background-color: var(--wb-badge-critical-bg);
+  border: 1px solid var(--wb-badge-critical-border);
+  color: var(--wb-badge-critical-text);
+}
+
+.wb-badge-high {
+  background-color: var(--wb-badge-high-bg);
+  border: 1px solid var(--wb-badge-high-border);
+  color: var(--wb-badge-high-text);
+}
+
+.wb-badge-medium {
+  background-color: var(--wb-badge-medium-bg);
+  border: 1px solid var(--wb-badge-medium-border);
+  color: var(--wb-badge-medium-text);
+}
+
+.wb-badge-info {
+  background-color: var(--wb-badge-info-bg);
+  border: 1px solid var(--wb-badge-info-border);
+  color: var(--wb-badge-info-text);
+}
+
+.wb-badge-success {
+  background-color: var(--wb-badge-success-bg);
+  border: 1px solid var(--wb-badge-success-border);
+  color: var(--wb-badge-success-text);
+}
+
+.wb-badge-purple {
+  background-color: var(--wb-badge-purple-bg);
+  border: 1px solid var(--wb-badge-purple-border);
+  color: var(--wb-badge-purple-text);
+}
+
+.wb-badge-neutral {
+  background-color: var(--wb-badge-neutral-bg);
+  border: 1px solid var(--wb-badge-neutral-border);
+  color: var(--wb-badge-neutral-text);
+}
+
+/* Semantic Execution Context Pills */
+.wb-ctx-sw {
+  background-color: var(--wb-ctx-sw-bg);
+  border: 1px solid var(--wb-ctx-sw-border);
+  color: var(--wb-ctx-sw-text);
+}
+
+.wb-ctx-cs-main {
+  background-color: var(--wb-ctx-cs-main-bg);
+  border: 1px solid var(--wb-ctx-cs-main-border);
+  color: var(--wb-ctx-cs-main-text);
+}
+
+.wb-ctx-cs-iso {
+  background-color: var(--wb-ctx-cs-iso-bg);
+  border: 1px solid var(--wb-ctx-cs-iso-border);
+  color: var(--wb-ctx-cs-iso-text);
+}
+
+.wb-ctx-ui {
+  background-color: var(--wb-ctx-ui-bg);
+  border: 1px solid var(--wb-ctx-ui-border);
+  color: var(--wb-ctx-ui-text);
+}
+
+.wb-ctx-offscreen {
+  background-color: var(--wb-ctx-offscreen-bg);
+  border: 1px solid var(--wb-ctx-offscreen-border);
+  color: var(--wb-ctx-offscreen-text);
+}
+
+.wb-ctx-sandbox {
+  background-color: var(--wb-ctx-sandbox-bg);
+  border: 1px solid var(--wb-ctx-sandbox-border);
+  color: var(--wb-ctx-sandbox-text);
+}
+
+.wb-ctx-war {
+  background-color: var(--wb-ctx-war-bg);
+  border: 1px solid var(--wb-ctx-war-border);
+  color: var(--wb-ctx-war-text);
+}
+
+.wb-ctx-unknown {
+  background-color: var(--wb-ctx-unknown-bg);
+  border: 1px solid var(--wb-ctx-unknown-border);
+  color: var(--wb-ctx-unknown-text);
+}
+
+/* Semantic Notice Banners */
+.wb-banner-warn {
+  background-color: var(--wb-banner-warn-bg);
+  border: 1px solid var(--wb-banner-warn-border);
+  color: var(--wb-banner-warn-text);
+}
+
+.wb-banner-danger {
+  background-color: var(--wb-banner-danger-bg);
+  border: 1px solid var(--wb-banner-danger-border);
+  color: var(--wb-banner-danger-text);
+}
+
+.wb-banner-info {
+  background-color: var(--wb-banner-info-bg);
+  border: 1px solid var(--wb-banner-info-border);
+  color: var(--wb-banner-info-text);
+}
+
+/* Active-pane focus accent (Lazygit-inspired top bar ring, zero layout shift) */
+.wb-pane-focused {
+  box-shadow: inset 0 2px 0 0 var(--wb-focus-ring);
+}
+
+/* Semantic checkerboard backdrop for transparent raster image previews */
+.wb-checkerboard {
+  background-color: var(--wb-checker-b);
+  background-image:
+    linear-gradient(45deg, var(--wb-checker-a) 25%, transparent 25%),
+    linear-gradient(-45deg, var(--wb-checker-a) 25%, transparent 25%),
+    linear-gradient(45deg, transparent 75%, var(--wb-checker-a) 75%),
+    linear-gradient(-45deg, transparent 75%, var(--wb-checker-a) 75%);
+  background-size: 16px 16px;
+  background-position: 0 0, 0 8px, 8px -8px, -8px 0;
+}
+
+/* CodeMirror 6 layout & theme-aware security highlight decorations */
 .cm-editor {
   height: 100%;
   width: 100%;
   font-family: var(--wb-mono);
   font-size: 13px;
-  background-color: #0b1120 !important;
+  background-color: var(--cm-editor-bg);
+  color: var(--wb-text-primary);
 }
 
 .cm-editor.cm-focused {
@@ -64,57 +460,96 @@ body,
 }
 
 .cm-gutters {
-  background-color: #0f172a !important;
-  border-right: 1px solid var(--wb-border) !important;
-  color: #64748b !important;
+  background-color: var(--cm-gutter-bg);
+  border-right: 1px solid var(--wb-border);
+  color: var(--cm-gutter-text);
+  font-size: 11px;
+}
+
+.cm-gutters .cm-lineNumbers {
+  min-width: 26px;
+}
+
+.cm-gutters .cm-lineNumbers .cm-gutterElement {
+  font-size: 11px;
+  min-width: 26px;
+  padding: 0 4px 0 4px;
+  display: flex;
+  align-items: center;
+  justify-content: flex-end;
+}
+
+.cm-gutters .cm-foldGutter {
+  width: 12px;
+  min-width: 12px;
+}
+
+.cm-gutters .cm-foldGutter .cm-gutterElement {
+  padding: 0 1px;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  font-size: 10px;
 }
 
 /* Highlighted sensitive sink line */
 .cm-sink-line {
-  background-color: rgba(249, 115, 22, 0.14) !important;
-  box-shadow: inset 3px 0 0 #f97316;
+  background-color: var(--cm-sink-bg) !important;
+  box-shadow: inset 3px 0 0 var(--cm-sink-border);
 }
 
 /* Critical RHC/eval or high-severity finding line */
 .cm-critical-line {
-  background-color: rgba(239, 68, 68, 0.18) !important;
-  box-shadow: inset 3px 0 0 #ef4444;
+  background-color: var(--cm-critical-bg) !important;
+  box-shadow: inset 3px 0 0 var(--cm-critical-border);
 }
 
 /* Active click-to-jump target line */
 .cm-jump-line {
-  background-color: rgba(56, 189, 248, 0.25) !important;
-  box-shadow: inset 3px 0 0 #38bdf8;
+  background-color: var(--cm-jump-bg) !important;
+  box-shadow: inset 3px 0 0 var(--cm-jump-border);
 }
 
 /* Custom gutter dot for flagged sink lines */
+.cm-sink-gutter-col {
+  width: 10px;
+  min-width: 10px;
+}
+
+.cm-sink-gutter-col .cm-gutterElement {
+  padding: 0;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+}
+
 .cm-sink-gutter {
-  width: 12px;
+  width: 10px;
   display: flex;
   align-items: center;
   justify-content: center;
 }
 
 .cm-sink-dot {
-  width: 7px;
-  height: 7px;
+  width: 6px;
+  height: 6px;
   border-radius: 9999px;
-  background-color: #f97316;
+  background-color: var(--cm-sink-border);
   display: inline-block;
 }
 
 .cm-sink-dot-critical {
-  background-color: #ef4444;
+  background-color: var(--cm-critical-border);
 }
 
-/* Clickable cross-context Flow Gutter (Phase 3C) */
+/* Clickable cross-context Flow Gutter */
 .cm-flow-gutter {
-  width: 18px;
-  min-width: 18px;
+  width: 16px;
+  min-width: 16px;
 }
 
 .cm-flow-gutter .cm-gutterElement {
-  padding: 0 !important;
+  padding: 0;
   display: flex;
   align-items: center;
   justify-content: center;
@@ -124,30 +559,86 @@ body,
   display: inline-flex;
   align-items: center;
   justify-content: center;
-  width: 16px;
-  height: 16px;
+  width: 14px;
+  height: 14px;
   border: 0;
   border-radius: 3px;
   background: transparent;
-  color: #22d3ee;
-  font-size: 11px;
+  color: var(--cm-flow-color);
+  font-size: 10px;
   line-height: 1;
   cursor: pointer;
   transition: background-color 120ms ease, color 120ms ease, box-shadow 120ms ease;
 }
 
 .cm-flow-marker:hover {
-  background-color: rgba(34, 211, 238, 0.18);
-  color: #67e8f9;
-  box-shadow: 0 0 6px rgba(34, 211, 238, 0.45);
+  background-color: var(--cm-flow-hover-bg);
+  color: var(--cm-flow-hover-color);
 }
 
 .cm-flow-marker-chain {
-  color: #e879f9;
+  color: var(--cm-flow-chain-color);
 }
 
 .cm-flow-marker-chain:hover {
-  background-color: rgba(232, 121, 249, 0.2);
-  color: #f5d0fe;
-  box-shadow: 0 0 6px rgba(232, 121, 249, 0.5);
+  background-color: var(--cm-flow-chain-hover-bg);
+  color: var(--cm-flow-chain-hover-color);
+}
+
+/* Trojan-Source bidi & zero-width Unicode marker badges */
+.cm-special-char-badge {
+  display: inline-block;
+  margin: 0 1px;
+  padding: 0 3px;
+  border-radius: 3px;
+  font-family: var(--wb-mono);
+  font-size: 10px;
+  font-weight: 700;
+  line-height: 1.3;
+  vertical-align: baseline;
+  background-color: var(--wb-badge-critical-bg);
+  border: 1px solid var(--wb-badge-critical-border);
+  color: var(--wb-badge-critical-text);
+  cursor: help;
+}
+
+/* 0-KB Custom Scrollbar Risk-Tick Rail (flex sibling outside .cm-scroller) */
+.wb-risk-rail {
+  border-left: 1px solid var(--wb-border);
+  background-color: var(--wb-bg-chrome);
+}
+
+.wb-risk-tick {
+  position: absolute;
+  left: 1px;
+  right: 1px;
+  height: 3px;
+  padding: 0;
+  border: 0;
+  border-radius: 1px;
+  cursor: pointer;
+  opacity: 0.92;
+  transition: opacity 100ms ease, transform 100ms ease;
+}
+
+.wb-risk-tick:hover {
+  opacity: 1;
+  transform: scaleY(1.6);
+  z-index: 2;
+}
+
+.wb-risk-tick-critical {
+  background-color: var(--cm-critical-border);
+}
+
+.wb-risk-tick-sink {
+  background-color: var(--cm-sink-border);
+}
+
+.wb-risk-tick-bookmark {
+  background-color: var(--cm-flow-chain-color);
+}
+
+.wb-risk-tick-flow {
+  background-color: var(--cm-flow-color);
 }

@@ -6,8 +6,13 @@ import {
   Copy,
   Check,
   Download,
-  Cpu,
   XCircle,
+  PanelLeft,
+  PanelRight,
+  Sun,
+  Moon,
+  Keyboard,
+  Search,
 } from "lucide-react";
 import { useWorkbenchStore } from "../store/useWorkbenchStore.js";
 import ExportModal from "./ExportModal.jsx";
@@ -39,38 +44,25 @@ async function copyTextSafe(text) {
   return ok;
 }
 
-function getTokenPillClasses(approxTokens, selectedCount) {
-  if (selectedCount === 0) {
-    return "rounded-md border border-slate-700 bg-slate-900 px-2.5 py-1 font-mono text-[11px] text-slate-400";
-  }
-  if (approxTokens <= 80000) {
-    return "rounded-md border border-emerald-800/80 bg-emerald-950/60 px-2.5 py-1 font-mono text-[11px] text-emerald-200";
-  }
-  if (approxTokens <= 180000) {
-    return "rounded-md border border-amber-700/80 bg-amber-950/60 px-2.5 py-1 font-mono text-[11px] text-amber-200";
-  }
-  return "rounded-md border border-red-800/80 bg-red-950/70 px-2.5 py-1 font-mono text-[11px] text-red-200";
-}
-
 function CharlotteLogoMark() {
   return (
     <svg
       viewBox="0 0 64 64"
-      className="h-5 w-5 shrink-0"
+      className="h-5 w-5 shrink-0 text-wb-text"
       aria-hidden="true"
     >
       <path
         d="M32 6L54 15V32.5C54 46 44.2 55 32 58.5C19.8 55 10 46 10 32.5V15L32 6Z"
-        fill="#0284c7"
-        fillOpacity="0.22"
-        stroke="#38bdf8"
+        fill="var(--wb-accent)"
+        fillOpacity="0.18"
+        stroke="var(--wb-accent)"
         strokeWidth="4"
         strokeLinejoin="round"
       />
       <path
         d="M41.2 24C39 21 35.8 19.4 32 19.4C25 19.4 20 24.7 20 32C20 39.3 25 44.6 32 44.6C35.9 44.6 39.1 42.9 41.3 39.9"
         fill="none"
-        stroke="#f8fafc"
+        stroke="currentColor"
         strokeWidth="5"
         strokeLinecap="round"
       />
@@ -80,26 +72,46 @@ function CharlotteLogoMark() {
 
 export default function TopBar({ onOpenArchivePicker, onOpenFolderPicker }) {
   const report = useWorkbenchStore((s) => s.report);
-  const runtime = useWorkbenchStore((s) => s.runtime);
   const isAnalyzing = useWorkbenchStore((s) => s.isAnalyzing);
   const tokenStats = useWorkbenchStore((s) => s.tokenStats);
+  const theme = useWorkbenchStore((s) => s.theme);
+  const explorerCollapsed = useWorkbenchStore((s) => s.explorerCollapsed);
+  const triageCollapsed = useWorkbenchStore((s) => s.triageCollapsed);
   const closeCurrentPackage = useWorkbenchStore((s) => s.closeCurrentPackage);
   const buildChunkedXmlBundle = useWorkbenchStore((s) => s.buildChunkedXmlBundle);
+  const toggleTheme = useWorkbenchStore((s) => s.toggleTheme);
+  const toggleExplorerCollapsed = useWorkbenchStore(
+    (s) => s.toggleExplorerCollapsed
+  );
+  const toggleTriageCollapsed = useWorkbenchStore((s) => s.toggleTriageCollapsed);
+  const toggleShortcutsModal = useWorkbenchStore((s) => s.toggleShortcutsModal);
+  const openPalette = useWorkbenchStore((s) => s.openPalette);
 
   const [menuOpen, setMenuOpen] = useState(false);
   const [exportOpen, setExportOpen] = useState(false);
-  const [copiedSha, setCopiedSha] = useState(false);
   const [copiedXml, setCopiedXml] = useState(false);
   const menuRef = useRef(null);
 
   const meta = report?.metadata ?? null;
-  const stats = report?.stats ?? null;
-  const shortSha = meta?.sha256 ? meta.sha256.slice(0, 12) : "";
+  const canExport = Boolean(report) && !isAnalyzing && tokenStats.selectedCount > 0;
 
   // Close export modal if package is closed or swapped
   useEffect(() => {
     setExportOpen(false);
   }, [report]);
+
+  // Listen for StatusBar token-pill click to open ExportModal
+  useEffect(() => {
+    const onOpenExport = () => {
+      if (report && !isAnalyzing) {
+        setExportOpen(true);
+      }
+    };
+    window.addEventListener("charlotte:open-export", onOpenExport);
+    return () => {
+      window.removeEventListener("charlotte:open-export", onOpenExport);
+    };
+  }, [report, isAnalyzing]);
 
   useEffect(() => {
     if (!menuOpen) return undefined;
@@ -121,21 +133,11 @@ export default function TopBar({ onOpenArchivePicker, onOpenFolderPicker }) {
     };
   }, [menuOpen]);
 
-  const handleCopySha = async () => {
-    if (!meta?.sha256) return;
-    const ok = await copyTextSafe(meta.sha256);
-    if (ok) {
-      setCopiedSha(true);
-      setTimeout(() => setCopiedSha(false), 1400);
-    }
-  };
-
   const handleQuickCopyXml = async () => {
     if (!report || tokenStats.selectedCount === 0) return;
     const bundle = buildChunkedXmlBundle();
     if (!bundle || bundle.parts.length === 0) return;
 
-    // If chunking splits into 2+ parts, open ExportModal for sequential copying
     if (bundle.parts.length > 1) {
       setExportOpen(true);
       return;
@@ -148,32 +150,30 @@ export default function TopBar({ onOpenArchivePicker, onOpenFolderPicker }) {
     }
   };
 
-  const canExport = Boolean(report) && !isAnalyzing && tokenStats.selectedCount > 0;
-  const isFolder = meta?.format === "FOLDER";
-
   return (
     <>
-      <header className="flex shrink-0 flex-wrap items-center gap-2 border-b border-slate-800 bg-slate-900 px-3 py-2">
+      <header className="flex h-11 shrink-0 items-center gap-2 border-b border-wb-border bg-wb-chrome px-3">
+        {/* Brand */}
         <div
-          className="mr-1 flex items-center gap-2 select-none"
+          className="mr-1 flex shrink-0 items-center gap-2 select-none"
           title="Charlotte — CRX Security Workbench"
         >
           <CharlotteLogoMark />
-          <span className="text-sm font-bold tracking-tight text-slate-100">
+          <span className="text-sm font-bold tracking-tight text-wb-text">
             Charlotte
           </span>
-          <span className="rounded bg-slate-800 px-1.5 py-0.5 font-mono text-[10px] text-slate-400">
-            v0.3.0
+          <span className="wb-badge-neutral rounded px-1.5 py-0.5 font-mono text-[10px] leading-none">
+            v0.4.0
           </span>
         </div>
 
         {/* Open Popover Menu */}
-        <div ref={menuRef} className="relative">
+        <div ref={menuRef} className="relative shrink-0">
           <button
             type="button"
             disabled={isAnalyzing}
             onClick={() => setMenuOpen((prev) => !prev)}
-            className="inline-flex items-center gap-1.5 rounded-md bg-sky-600 px-2.5 py-1.5 text-xs font-semibold text-white hover:bg-sky-500 disabled:cursor-not-allowed disabled:opacity-50"
+            className="inline-flex h-7 items-center gap-1.5 rounded-md bg-wb-accent px-2.5 text-xs font-semibold text-white transition-opacity hover:opacity-90 disabled:cursor-not-allowed disabled:opacity-50"
           >
             <Upload className="h-3.5 w-3.5" />
             <span>Open</span>
@@ -181,16 +181,16 @@ export default function TopBar({ onOpenArchivePicker, onOpenFolderPicker }) {
           </button>
 
           {menuOpen && (
-            <div className="absolute top-full left-0 z-40 mt-1.5 w-52 rounded-md border border-slate-700 bg-slate-900 py-1 shadow-xl">
+            <div className="absolute top-full left-0 z-40 mt-1.5 w-52 rounded-md border border-wb-border bg-wb-elevated py-1 shadow-xl">
               <button
                 type="button"
                 onClick={() => {
                   setMenuOpen(false);
                   onOpenArchivePicker();
                 }}
-                className="flex w-full items-center gap-2 px-3 py-2 text-left text-xs text-slate-200 hover:bg-slate-800"
+                className="flex w-full items-center gap-2 px-3 py-2 text-left text-xs text-wb-text hover:bg-wb-surface"
               >
-                <Upload className="h-3.5 w-3.5 text-sky-400" />
+                <Upload className="h-3.5 w-3.5 text-wb-accent-text" />
                 <span>Open .CRX / .ZIP</span>
               </button>
 
@@ -200,13 +200,13 @@ export default function TopBar({ onOpenArchivePicker, onOpenFolderPicker }) {
                   setMenuOpen(false);
                   onOpenFolderPicker();
                 }}
-                className="flex w-full items-center gap-2 px-3 py-2 text-left text-xs text-slate-200 hover:bg-slate-800"
+                className="flex w-full items-center gap-2 px-3 py-2 text-left text-xs text-wb-text hover:bg-wb-surface"
               >
-                <FolderOpen className="h-3.5 w-3.5 text-cyan-400" />
+                <FolderOpen className="h-3.5 w-3.5 text-wb-accent-text" />
                 <span>Open Unpacked Folder</span>
               </button>
 
-              <div className="my-1 border-t border-slate-800" />
+              <div className="my-1 border-t border-wb-border-subtle" />
 
               <button
                 type="button"
@@ -216,7 +216,7 @@ export default function TopBar({ onOpenArchivePicker, onOpenFolderPicker }) {
                   setExportOpen(false);
                   closeCurrentPackage();
                 }}
-                className="flex w-full items-center gap-2 px-3 py-2 text-left text-xs text-red-300 hover:bg-red-950/60 disabled:cursor-not-allowed disabled:opacity-40"
+                className="flex w-full items-center gap-2 px-3 py-2 text-left text-xs text-wb-danger-text hover:bg-wb-surface disabled:cursor-not-allowed disabled:opacity-40"
               >
                 <XCircle className="h-3.5 w-3.5" />
                 <span>Close Extension</span>
@@ -225,10 +225,11 @@ export default function TopBar({ onOpenArchivePicker, onOpenFolderPicker }) {
           )}
         </div>
 
+        {/* Loaded Package Identity (compact; forensic pills live in StatusBar) */}
         {meta ? (
-          <div className="flex min-w-0 items-center gap-2 rounded-md border border-slate-700/80 bg-slate-950/70 px-2.5 py-1 text-xs">
+          <div className="flex min-w-0 items-center gap-2 rounded-md border border-wb-border-subtle bg-wb-panel/80 px-2.5 py-1 text-xs">
             <span
-              className="max-w-[200px] truncate font-semibold text-slate-100"
+              className="max-w-[240px] truncate font-semibold text-wb-text"
               title={
                 meta.rawName && meta.rawName !== meta.name
                   ? `${meta.name} (raw: ${meta.rawName})`
@@ -237,87 +238,130 @@ export default function TopBar({ onOpenArchivePicker, onOpenFolderPicker }) {
             >
               {meta.name}
             </span>
-            <span className="font-mono text-[11px] text-slate-400">
+            <span className="shrink-0 font-mono text-[11px] text-wb-text-secondary">
               v{meta.version}
-            </span>
-            <span className="rounded bg-slate-800 px-1.5 py-0.5 font-mono text-[10px] font-semibold text-sky-300">
-              MV{meta.manifestVersion ?? "?"}
-            </span>
-            <span
-              title={
-                meta.strippedWrapperDir
-                  ? `Stripped wrapper folder: ${meta.strippedWrapperDir}/`
-                  : `Source format: ${meta.format}`
-              }
-              className={
-                isFolder
-                  ? "rounded border border-cyan-800/80 bg-cyan-950/80 px-1.5 py-0.5 font-mono text-[10px] font-semibold text-cyan-200"
-                  : "rounded bg-slate-800 px-1.5 py-0.5 font-mono text-[10px] text-slate-300"
-              }
-            >
-              {meta.format}
-            </span>
-
-            {shortSha && (
-              <button
-                type="button"
-                onClick={handleCopySha}
-                title={`Click to copy full SHA-256${isFolder ? " folder fingerprint" : ""}: ${meta.sha256}`}
-                className="inline-flex items-center gap-1 rounded bg-slate-800/90 px-1.5 py-0.5 font-mono text-[10px] text-slate-300 hover:bg-slate-700 hover:text-white"
-              >
-                <span>sha256:{shortSha}</span>
-                {copiedSha ? (
-                  <Check className="h-3 w-3 text-emerald-400" />
-                ) : (
-                  <Copy className="h-3 w-3 text-slate-400" />
-                )}
-              </button>
-            )}
-
-            <span
-              title={
-                runtime === "worker"
-                  ? `Parsed ${stats?.jsFilesParsed ?? 0} JS files in ${stats?.durationMs ?? 0}ms inside Web Worker`
-                  : `Parsed ${stats?.jsFilesParsed ?? 0} JS files in ${stats?.durationMs ?? 0}ms via main-thread fallback`
-              }
-              className={
-                runtime === "worker"
-                  ? "inline-flex items-center gap-1 rounded border border-emerald-800/80 bg-emerald-950/70 px-1.5 py-0.5 font-mono text-[10px] font-semibold text-emerald-300"
-                  : "inline-flex items-center gap-1 rounded border border-amber-800/80 bg-amber-950/70 px-1.5 py-0.5 font-mono text-[10px] font-semibold text-amber-300"
-              }
-            >
-              <Cpu className="h-3 w-3" />
-              <span>{runtime === "worker" ? "Worker" : "Fallback"}</span>
             </span>
           </div>
         ) : (
-          <span className="font-mono text-xs text-slate-500">No package loaded</span>
+          <span className="truncate font-mono text-xs text-wb-text-muted">
+            No package loaded
+          </span>
+        )}
+
+        {report && (
+          <button
+            type="button"
+            onClick={() => openPalette("files")}
+            title="Quick Open File (Ctrl+P / Ctrl+K) · Symbols (@ / Ctrl+Shift+O)"
+            aria-label="Quick Open File or Symbol Outline"
+            className="inline-flex h-7 shrink-0 items-center gap-1.5 rounded-md border border-wb-border bg-wb-panel px-2 text-xs text-wb-text-secondary transition-colors hover:border-wb-accent hover:bg-wb-surface hover:text-wb-text"
+          >
+            <Search className="h-3 w-3 text-wb-accent-text" />
+            <span className="hidden sm:inline">Quick Open</span>
+            <kbd className="rounded border border-wb-border bg-wb-base px-1 py-px font-mono text-[10px] font-semibold text-wb-text-muted">
+              Ctrl+P
+            </kbd>
+          </button>
         )}
 
         <div className="flex-1" />
 
-        <div
-          className={getTokenPillClasses(
-            tokenStats.approxTokens,
-            tokenStats.selectedCount
-          )}
-          title="Estimated Gemini prompt budget (Green <= 80K, Amber <= 180K, Red > 180K tokens)"
-        >
-          Selected: {tokenStats.selectedCount} files (~
-          {tokenStats.approxTokens.toLocaleString()} tokens)
+        {/* Pane Collapse Toggles + Theme + Shortcuts */}
+        <div className="flex shrink-0 items-center gap-1">
+          <button
+            type="button"
+            onClick={toggleExplorerCollapsed}
+            title={
+              explorerCollapsed
+                ? "Show Package Explorer (Ctrl+B)"
+                : "Hide Package Explorer (Ctrl+B)"
+            }
+            aria-label={
+              explorerCollapsed
+                ? "Show Package Explorer"
+                : "Hide Package Explorer"
+            }
+            aria-pressed={!explorerCollapsed}
+            className={
+              !explorerCollapsed
+                ? "inline-flex h-7 w-7 items-center justify-center rounded-md border border-wb-border bg-wb-accent-soft text-wb-accent-text transition-colors hover:bg-wb-surface"
+                : "inline-flex h-7 w-7 items-center justify-center rounded-md border border-transparent text-wb-text-secondary transition-colors hover:border-wb-border hover:bg-wb-surface hover:text-wb-text"
+            }
+          >
+            <PanelLeft className="h-3.5 w-3.5" />
+          </button>
+
+          <button
+            type="button"
+            onClick={toggleTriageCollapsed}
+            title={
+              triageCollapsed
+                ? "Show Triage Panel (Ctrl+Alt+B)"
+                : "Hide Triage Panel (Ctrl+Alt+B)"
+            }
+            aria-label={
+              triageCollapsed ? "Show Triage Panel" : "Hide Triage Panel"
+            }
+            aria-pressed={!triageCollapsed}
+            className={
+              !triageCollapsed
+                ? "inline-flex h-7 w-7 items-center justify-center rounded-md border border-wb-border bg-wb-accent-soft text-wb-accent-text transition-colors hover:bg-wb-surface"
+                : "inline-flex h-7 w-7 items-center justify-center rounded-md border border-transparent text-wb-text-secondary transition-colors hover:border-wb-border hover:bg-wb-surface hover:text-wb-text"
+            }
+          >
+            <PanelRight className="h-3.5 w-3.5" />
+          </button>
+
+          <div className="mx-1 h-4 w-px bg-wb-border" aria-hidden="true" />
+
+          <button
+            type="button"
+            onClick={toggleTheme}
+            title={
+              theme === "dark"
+                ? "Switch to Light Mode"
+                : "Switch to Dark Mode"
+            }
+            aria-label={
+              theme === "dark"
+                ? "Switch to Light Mode"
+                : "Switch to Dark Mode"
+            }
+            className="inline-flex h-7 w-7 items-center justify-center rounded-md border border-transparent text-wb-text-secondary transition-colors hover:border-wb-border hover:bg-wb-surface hover:text-wb-text"
+          >
+            {theme === "dark" ? (
+              <Sun className="h-3.5 w-3.5" />
+            ) : (
+              <Moon className="h-3.5 w-3.5" />
+            )}
+          </button>
+
+          <button
+            type="button"
+            onClick={toggleShortcutsModal}
+            title="Keyboard Shortcuts (?)"
+            aria-label="Keyboard Shortcuts"
+            className="inline-flex h-7 items-center gap-1 rounded-md border border-transparent px-1.5 font-mono text-[11px] font-semibold text-wb-text-secondary transition-colors hover:border-wb-border hover:bg-wb-surface hover:text-wb-text"
+          >
+            <Keyboard className="h-3.5 w-3.5" />
+            <span>?</span>
+          </button>
         </div>
 
+        <div className="h-4 w-px bg-wb-border" aria-hidden="true" />
+
+        {/* Export Actions */}
         <button
           type="button"
           disabled={!canExport}
           onClick={handleQuickCopyXml}
           title="Copies immediately if bundle fits in 1 part; opens Export Modal when split into multiple parts"
-          className="inline-flex items-center gap-1.5 rounded-md border border-slate-700 bg-slate-800 px-2.5 py-1.5 text-xs font-semibold text-slate-200 hover:bg-slate-700 disabled:cursor-not-allowed disabled:opacity-40"
+          className="inline-flex h-7 shrink-0 items-center gap-1.5 rounded-md border border-wb-border bg-wb-surface px-2.5 text-xs font-semibold text-wb-text transition-colors hover:bg-wb-elevated disabled:cursor-not-allowed disabled:opacity-40"
         >
           {copiedXml ? (
-            <Check className="h-3.5 w-3.5 text-emerald-400" />
+            <Check className="h-3.5 w-3.5 text-emerald-500" />
           ) : (
-            <Copy className="h-3.5 w-3.5" />
+            <Copy className="h-3.5 w-3.5 text-wb-text-secondary" />
           )}
           <span>{copiedXml ? "Copied XML" : "Copy XML"}</span>
         </button>
@@ -326,7 +370,7 @@ export default function TopBar({ onOpenArchivePicker, onOpenFolderPicker }) {
           type="button"
           disabled={!canExport}
           onClick={() => setExportOpen(true)}
-          className="inline-flex items-center gap-1.5 rounded-md bg-sky-600 px-2.5 py-1.5 text-xs font-semibold text-white hover:bg-sky-500 disabled:cursor-not-allowed disabled:opacity-40"
+          className="inline-flex h-7 shrink-0 items-center gap-1.5 rounded-md bg-wb-accent px-2.5 text-xs font-semibold text-white transition-opacity hover:opacity-90 disabled:cursor-not-allowed disabled:opacity-40"
         >
           <Download className="h-3.5 w-3.5" />
           <span>Export Bundle</span>

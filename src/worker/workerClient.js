@@ -6,6 +6,7 @@ import {
   forceScanFile,
   rebuildDerivedPackageData,
 } from "../engine/runPipeline.js";
+import { sha256Hex } from "../engine/crxUnpacker.js";
 import { searchCachedFiles } from "../engine/globalSearch.js";
 import { indexFileSymbols } from "../engine/symbolIndexer.js";
 
@@ -110,6 +111,21 @@ function attachWorkerListeners(worker) {
       pending.resolve({
         path: msg.path,
         result: msg.result,
+      });
+    } else if (msg.type === "BINARY_PREVIEW") {
+      pending.resolve({
+        path: msg.path,
+        ok: Boolean(msg.ok),
+        mime: msg.mime ?? null,
+        buffer: msg.buffer ?? null,
+        reason: msg.reason ?? null,
+      });
+    } else if (msg.type === "FILE_HASHED") {
+      pending.resolve({
+        path: msg.path,
+        ok: Boolean(msg.ok),
+        sha256: msg.sha256 ?? null,
+        reason: msg.reason ?? null,
       });
     } else if (msg.type === "FILE_UPDATED") {
       pending.resolve({
@@ -225,13 +241,17 @@ export async function analyzePackage(arrayBuffer, options = {}) {
   }
 
   clearFallbackCache();
+  let binaryPreviewMap = null;
   const report = await runPipeline(arrayBuffer, {
     fileName,
     ignoreGlobs,
     onProgress,
+    onBinaryPreviewMap(map) {
+      binaryPreviewMap = map;
+    },
     yieldToMain: true,
   });
-  fallbackPackageCache = createPackageCacheFromReport(report);
+  fallbackPackageCache = createPackageCacheFromReport(report, binaryPreviewMap);
 
   return {
     report,
@@ -285,16 +305,20 @@ export async function analyzeFolder(entries, options = {}) {
   }
 
   clearFallbackCache();
+  let binaryPreviewMap = null;
   const report = await runPipeline(
     { kind: "folder", folderName, entries },
     {
       fileName: folderName,
       ignoreGlobs,
       onProgress,
+      onBinaryPreviewMap(map) {
+        binaryPreviewMap = map;
+      },
       yieldToMain: true,
     }
   );
-  fallbackPackageCache = createPackageCacheFromReport(report);
+  fallbackPackageCache = createPackageCacheFromReport(report, binaryPreviewMap);
 
   return {
     report,
@@ -546,6 +570,162 @@ export async function indexFileSymbolsInPackage(path) {
   return {
     path,
     result,
+    runtime: "main-thread-fallback",
+  };
+}
+
+/**
+ * Lazily retrieves a fresh ArrayBuffer + MIME type for a cached raster image preview
+ * (<=256 KB, <=15 MB cumulative, excluding .svg) from the Worker or fallback cache.
+ */
+export async function getBinaryPreviewInPackage(path) {
+  const activeRuntime = workerStatus === "ready" ? "worker" : "main-thread-fallback";
+  if (!path || typeof path !== "string") {
+    return {
+      path: path ?? "",
+      ok: false,
+      mime: null,
+      buffer: null,
+      reason: "unavailable",
+      runtime: activeRuntime,
+    };
+  }
+
+  if (workerStatus === "ready" && workerInstance) {
+    const requestId = nextRequestId("preview");
+    const payload = await new Promise((resolve, reject) => {
+      pendingRequests.set(requestId, {
+        resolve,
+        reject,
+        timeoutId: null,
+        onProgress: null,
+      });
+
+      workerInstance.postMessage({
+        type: "GET_BINARY_PREVIEW",
+        requestId,
+        path,
+      });
+    });
+
+    return {
+      path: payload.path,
+      ok: payload.ok,
+      mime: payload.mime,
+      buffer: payload.buffer,
+      reason: payload.reason,
+      runtime: "worker",
+    };
+  }
+
+  const entry = fallbackPackageCache?.binaryPreviewMap?.get(path) ?? null;
+  if (!entry || !(entry.bytes instanceof Uint8Array)) {
+    return {
+      path,
+      ok: false,
+      mime: null,
+      buffer: null,
+      reason: "unavailable",
+      runtime: "main-thread-fallback",
+    };
+  }
+
+  return {
+    path,
+    ok: true,
+    mime: entry.mime,
+    buffer: entry.bytes.slice().buffer,
+    reason: null,
+    runtime: "main-thread-fallback",
+  };
+}
+
+/**
+ * Lazily computes (or retrieves cached) SHA-256 hex for a single file in the active package,
+ * mirrored identically across Worker and main-thread fallback modes.
+ */
+export async function hashFileInPackage(path) {
+  const activeRuntime = workerStatus === "ready" ? "worker" : "main-thread-fallback";
+  if (!path || typeof path !== "string") {
+    return {
+      path: path ?? "",
+      ok: false,
+      sha256: null,
+      reason: "uninflated",
+      runtime: activeRuntime,
+    };
+  }
+
+  if (workerStatus === "ready" && workerInstance) {
+    const requestId = nextRequestId("hash");
+    const payload = await new Promise((resolve, reject) => {
+      pendingRequests.set(requestId, {
+        resolve,
+        reject,
+        timeoutId: null,
+        onProgress: null,
+      });
+
+      workerInstance.postMessage({
+        type: "HASH_FILE",
+        requestId,
+        path,
+      });
+    });
+
+    return {
+      path: payload.path,
+      ok: payload.ok,
+      sha256: payload.sha256,
+      reason: payload.reason,
+      runtime: "worker",
+    };
+  }
+
+  const fileObj = fallbackPackageCache?.filesByPath.get(path) ?? null;
+  if (!fileObj) {
+    return {
+      path,
+      ok: false,
+      sha256: null,
+      reason: "uninflated",
+      runtime: "main-thread-fallback",
+    };
+  }
+
+  if (typeof fileObj.sha256 === "string" && fileObj.sha256.length > 0) {
+    return {
+      path,
+      ok: true,
+      sha256: fileObj.sha256,
+      reason: null,
+      runtime: "main-thread-fallback",
+    };
+  }
+
+  const textSource = !fileObj.isBinary
+    ? fileObj.rawContent !== null && fileObj.rawContent !== undefined
+      ? fileObj.rawContent
+      : fileObj.content
+    : null;
+
+  if (typeof textSource === "string") {
+    const sha256 = await sha256Hex(new TextEncoder().encode(textSource));
+    fileObj.sha256 = sha256;
+    return {
+      path,
+      ok: true,
+      sha256,
+      reason: null,
+      runtime: "main-thread-fallback",
+    };
+  }
+
+  return {
+    path,
+    ok: false,
+    sha256: null,
+    reason: "uninflated",
     runtime: "main-thread-fallback",
   };
 }

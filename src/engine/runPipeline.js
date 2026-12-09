@@ -1,4 +1,8 @@
-import { unpackCrx, prepareFolderEntries } from "./crxUnpacker.js";
+import {
+  unpackCrx,
+  prepareFolderEntries,
+  deriveExtensionIdFromBase64Key,
+} from "./crxUnpacker.js";
 import {
   parseAndFormatManifest,
   auditManifest,
@@ -41,6 +45,8 @@ const SVG_ACTIVE_CONTENT_RE = new RegExp(
     "ipt\\b|<foreignObject\\b|\\bon(?:load|error|click|mouseover|focus|animationstart)\\s*=|javascript\\s*:",
   "i"
 );
+const HIDDEN_UNICODE_RE =
+  /[\u202A-\u202E\u2066-\u2069\u200E\u200F\u061C\u200B-\u200D\uFEFF]/g;
 const SEVERITY_ORDER = { CRITICAL: 0, HIGH: 1, MEDIUM: 2, LOW: 3 };
 
 const BASE_FINDING_RULES = new Set([
@@ -68,6 +74,7 @@ const BASE_FINDING_RULES = new Set([
   "TROJAN_VENDOR_API",
   "OBFUSCATED_OR_HIGH_ENTROPY",
   "SVG_ACTIVE_CONTENT",
+  "HIDDEN_UNICODE_BIDI",
 ]);
 
 function yieldTick() {
@@ -89,6 +96,51 @@ function countDeobfTransforms(stats) {
     (stats.decodedCharCode ?? 0) +
     (stats.unwrappedProps ?? 0)
   );
+}
+
+function scanHiddenUnicode(text) {
+  if (typeof text !== "string" || text.length === 0) return null;
+  HIDDEN_UNICODE_RE.lastIndex = 0;
+
+  let count = 0;
+  let firstIndex = -1;
+  let hasBidi = false;
+  const codepoints = new Set();
+  let match;
+
+  while ((match = HIDDEN_UNICODE_RE.exec(text)) !== null) {
+    const idx = match.index;
+    const cp = text.charCodeAt(idx);
+    // Ignore leading UTF-8 BOM at offset 0; flag only mid-file U+FEFF
+    if (cp === 0xfeff && idx === 0) continue;
+
+    count += 1;
+    if (firstIndex === -1) firstIndex = idx;
+    if (
+      (cp >= 0x202a && cp <= 0x202e) ||
+      (cp >= 0x2066 && cp <= 0x2069) ||
+      cp === 0x200e ||
+      cp === 0x200f ||
+      cp === 0x061c
+    ) {
+      hasBidi = true;
+    }
+    codepoints.add(`U+${cp.toString(16).toUpperCase().padStart(4, "0")}`);
+  }
+
+  if (count === 0) return null;
+
+  let firstLine = 1;
+  for (let i = 0; i < firstIndex; i++) {
+    if (text.charCodeAt(i) === 10) firstLine += 1;
+  }
+
+  return {
+    count,
+    firstLine,
+    hasBidi,
+    codepoints: [...codepoints].sort(),
+  };
 }
 
 function computeStatsFromFiles(
@@ -288,6 +340,7 @@ export async function runPipeline(input, options = {}) {
     fileName = "package.crx",
     ignoreGlobs = "",
     onProgress = null,
+    onBinaryPreviewMap = null,
     yieldToMain = false,
   } = options;
   const start = performance.now();
@@ -309,6 +362,10 @@ export async function runPipeline(input, options = {}) {
   const unpacked = isFolderInput
     ? await prepareFolderEntries(input.entries)
     : await unpackCrx(input);
+
+  if (typeof onBinaryPreviewMap === "function" && unpacked.binaryPreviewMap instanceof Map) {
+    onBinaryPreviewMap(unpacked.binaryPreviewMap);
+  }
 
   reportProgress(onProgress, "manifest", 20, "Auditing manifest.json, DNR rulesets, and execution contexts...");
 
@@ -365,6 +422,16 @@ export async function runPipeline(input, options = {}) {
     }
   }
 
+  let extensionId = unpacked.extensionId ?? null;
+  let extensionIdSource = unpacked.extensionIdSource ?? null;
+  if (!extensionId && typeof manifest?.key === "string" && manifest.key.trim().length > 0) {
+    const derivedId = await deriveExtensionIdFromBase64Key(manifest.key);
+    if (derivedId) {
+      extensionId = derivedId;
+      extensionIdSource = "manifest-key";
+    }
+  }
+
   const {
     contextMap,
     findings: manifestFindings,
@@ -407,6 +474,8 @@ export async function runPipeline(input, options = {}) {
       bytes: entry.bytes,
       compressedBytes: entry.compressedBytes,
       magicHex: entry.magicHex,
+      wasmMeta: entry.wasmMeta ?? null,
+      sha256: entry.sha256 ?? null,
       content: entry.content,
       rawContent: entry.rawContent ?? null,
       skippedReason: entry.skippedReason,
@@ -439,13 +508,16 @@ export async function runPipeline(input, options = {}) {
   for (const file of files) {
     if (file.isBinary) {
       if (file.isWasm) {
+        const wasmDetail = file.wasmMeta?.ok
+          ? `, ${file.wasmMeta.importCount} imports, ${file.wasmMeta.exportCount} exports`
+          : "";
         findings.push({
           severity: "MEDIUM",
           ruleId: "BINARY_WASM_PRESENT",
           file: file.path,
           line: 1,
           context: file.contexts[0] ?? "UNKNOWN",
-          message: `Compiled WebAssembly binary detected (${(file.bytes / 1024).toFixed(1)} KB); inspect loader and host imports manually.`,
+          message: `Compiled WebAssembly binary detected (${(file.bytes / 1024).toFixed(1)} KB${wasmDetail}); inspect loader and host imports manually.`,
         });
       }
       continue;
@@ -606,6 +678,29 @@ export async function runPipeline(input, options = {}) {
     }
   }
 
+  for (const file of files) {
+    if (file.isBinary) continue;
+    const isManifestFile = file.path === "manifest.json";
+    if (!isManifestFile && (file.isVendor || file.isLocale || file.isMeta)) continue;
+
+    const hit =
+      scanHiddenUnicode(file.content) ??
+      (typeof file.rawContent === "string" ? scanHiddenUnicode(file.rawContent) : null);
+
+    if (hit) {
+      findings.push({
+        severity: "HIGH",
+        ruleId: "HIDDEN_UNICODE_BIDI",
+        file: file.path,
+        line: hit.firstLine,
+        context: file.contexts[0] ?? "UNKNOWN",
+        message: `Detected ${hit.count} hidden ${
+          hit.hasBidi ? "bidirectional/Trojan-Source" : "zero-width"
+        } Unicode character${hit.count === 1 ? "" : "s"} (${hit.codepoints.join(", ")}) — inspect for visual spoofing or concealed code.`,
+      });
+    }
+  }
+
   applyDynamicContextsToFiles(allDynamicContexts, fileByPath);
 
   for (const file of files) {
@@ -664,6 +759,8 @@ export async function runPipeline(input, options = {}) {
       fileName: resolvedFileName,
       format: unpacked.format,
       sha256: unpacked.sha256,
+      extensionId,
+      extensionIdSource,
       packageBytes: unpacked.packageBytes,
       strippedWrapperDir: unpacked.strippedWrapperDir,
       manifestParseStatus,
@@ -688,7 +785,7 @@ export async function runPipeline(input, options = {}) {
  * Builds the stateful worker / fallback cache from an AnalysisReport so single-file
  * mutations (NORMALIZE_FILE, FORCE_SCAN_FILE) and global search never re-unpack the package.
  */
-export function createPackageCacheFromReport(report) {
+export function createPackageCacheFromReport(report, binaryPreviewMap = null) {
   const filesByPath = new Map();
   const fileOrder = [];
 
@@ -740,6 +837,7 @@ export function createPackageCacheFromReport(report) {
     urlsByFile,
     cssUrlsByFile,
     pendingDynamicContexts: [],
+    binaryPreviewMap: binaryPreviewMap instanceof Map ? binaryPreviewMap : new Map(),
   };
 }
 
