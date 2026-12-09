@@ -7,6 +7,8 @@ import {
   forceScanFileInPackage,
   searchFilesInPackage,
   indexFileSymbolsInPackage,
+  getBinaryPreviewInPackage,
+  hashFileInPackage,
 } from "../worker/workerClient.js";
 import {
   estimateSelectedTokens,
@@ -375,6 +377,7 @@ export const useWorkbenchStore = create((set, get) => ({
   wordWrap: loadInitialWordWrap(),
   jumpTarget: null,
   jumpBackStack: [],
+  fileHashesByPath: {},
   jumpForwardStack: [],
   rightTab: "flows", // "flows" | "findings" | "urls" | "search"
   flowsThisFileOnly: false,
@@ -415,6 +418,7 @@ export const useWorkbenchStore = create((set, get) => ({
       globalSearchResults: null,
       globalSearchError: null,
       jumpBackStack: [],
+      fileHashesByPath: {},
       jumpForwardStack: [],
       progress: {
         stage: "read",
@@ -462,6 +466,7 @@ export const useWorkbenchStore = create((set, get) => ({
         fileActionNotice: null,
         jumpTarget: null,
         jumpBackStack: [],
+        fileHashesByPath: {},
         jumpForwardStack: [],
         rightTab: defaultTab,
         flowsThisFileOnly: false,
@@ -505,6 +510,7 @@ export const useWorkbenchStore = create((set, get) => ({
       globalSearchResults: null,
       globalSearchError: null,
       jumpBackStack: [],
+      fileHashesByPath: {},
       jumpForwardStack: [],
       progress: {
         stage: "read",
@@ -549,6 +555,7 @@ export const useWorkbenchStore = create((set, get) => ({
         fileActionNotice: null,
         jumpTarget: null,
         jumpBackStack: [],
+        fileHashesByPath: {},
         jumpForwardStack: [],
         rightTab: defaultTab,
         flowsThisFileOnly: false,
@@ -590,6 +597,7 @@ export const useWorkbenchStore = create((set, get) => ({
       fileActionNotice: null,
       jumpTarget: null,
       jumpBackStack: [],
+      fileHashesByPath: {},
       jumpForwardStack: [],
       rightTab: "flows",
       flowsThisFileOnly: false,
@@ -851,6 +859,73 @@ export const useWorkbenchStore = create((set, get) => ({
         });
       }
       return null;
+    }
+  },
+
+  fetchBinaryPreview: async (path) => {
+    if (!path || !get().report) {
+      return { ok: false, mime: null, buffer: null, reason: "unavailable" };
+    }
+
+    const runId = activeRunCounter;
+    try {
+      const res = await getBinaryPreviewInPackage(path);
+      if (runId !== activeRunCounter) {
+        return { ok: false, mime: null, buffer: null, reason: "stale" };
+      }
+      return {
+        ok: Boolean(res.ok),
+        mime: res.mime ?? null,
+        buffer: res.buffer ?? null,
+        reason: res.reason ?? null,
+      };
+    } catch {
+      return { ok: false, mime: null, buffer: null, reason: "error" };
+    }
+  },
+
+  computeFileSha256: async (path) => {
+    const { report, fileHashesByPath } = get();
+    if (!path || !report) {
+      return { ok: false, sha256: null, reason: "uninflated" };
+    }
+
+    if (typeof fileHashesByPath[path] === "string" && fileHashesByPath[path].length > 0) {
+      return { ok: true, sha256: fileHashesByPath[path], reason: null };
+    }
+
+    const existing = report.files?.find((f) => f.path === path);
+    if (existing && typeof existing.sha256 === "string" && existing.sha256.length > 0) {
+      return { ok: true, sha256: existing.sha256, reason: null };
+    }
+
+    const runId = activeRunCounter;
+    try {
+      const res = await hashFileInPackage(path);
+      if (runId !== activeRunCounter) {
+        return { ok: false, sha256: null, reason: "stale" };
+      }
+
+      if (res.ok && typeof res.sha256 === "string" && res.sha256.length > 0) {
+        set((state) => {
+          if (!state.report || runId !== activeRunCounter) return state;
+          if (state.fileHashesByPath[path] === res.sha256) return state;
+          return {
+            fileHashesByPath: {
+              ...state.fileHashesByPath,
+              [path]: res.sha256,
+            },
+          };
+        });
+      }
+
+      return {
+        ok: Boolean(res.ok),
+        sha256: res.sha256 ?? null,
+        reason: res.reason ?? null,
+      };
+    } catch {
+      return { ok: false, sha256: null, reason: "error" };
     }
   },
 

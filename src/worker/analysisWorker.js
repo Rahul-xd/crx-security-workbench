@@ -5,6 +5,7 @@ import {
   forceScanFile,
   rebuildDerivedPackageData,
 } from "../engine/runPipeline.js";
+import { sha256Hex } from "../engine/crxUnpacker.js";
 import { searchCachedFiles } from "../engine/globalSearch.js";
 import { indexFileSymbols } from "../engine/symbolIndexer.js";
 
@@ -94,10 +95,14 @@ self.onmessage = async (event) => {
             }
           : msg.buffer;
 
+      let binaryPreviewMap = null;
       const report = await runPipeline(pipelineInput, {
         fileName: folderName || fileName || "package.crx",
         ignoreGlobs: ignoreGlobs ?? "",
         yieldToMain: false,
+        onBinaryPreviewMap(map) {
+          binaryPreviewMap = map;
+        },
         onProgress(progress) {
           self.postMessage({
             type: "PROGRESS",
@@ -109,7 +114,7 @@ self.onmessage = async (event) => {
         },
       });
 
-      packageCache = createPackageCacheFromReport(report);
+      packageCache = createPackageCacheFromReport(report, binaryPreviewMap);
 
       self.postMessage({
         type: "RESULT",
@@ -270,6 +275,114 @@ self.onmessage = async (event) => {
         requestId,
         path,
         result,
+      });
+    } catch (err) {
+      self.postMessage({
+        type: "ERROR",
+        requestId,
+        error: err instanceof Error ? err.message : String(err),
+      });
+    }
+    return;
+  }
+
+  if (msg.type === "GET_BINARY_PREVIEW") {
+    const { requestId, path } = msg;
+    try {
+      const entry = packageCache?.binaryPreviewMap?.get(path) ?? null;
+      if (!entry || !(entry.bytes instanceof Uint8Array)) {
+        self.postMessage({
+          type: "BINARY_PREVIEW",
+          requestId,
+          path,
+          ok: false,
+          reason: "unavailable",
+          mime: null,
+          buffer: null,
+        });
+        return;
+      }
+
+      // Clone a fresh transferable slice so cached Uint8Array never detaches on repeat opens
+      const buffer = entry.bytes.slice().buffer;
+      self.postMessage(
+        {
+          type: "BINARY_PREVIEW",
+          requestId,
+          path,
+          ok: true,
+          reason: null,
+          mime: entry.mime,
+          buffer,
+        },
+        [buffer]
+      );
+    } catch (err) {
+      self.postMessage({
+        type: "ERROR",
+        requestId,
+        error: err instanceof Error ? err.message : String(err),
+      });
+    }
+    return;
+  }
+
+  if (msg.type === "HASH_FILE") {
+    const { requestId, path } = msg;
+    try {
+      const fileObj = packageCache?.filesByPath.get(path) ?? null;
+      if (!fileObj) {
+        self.postMessage({
+          type: "FILE_HASHED",
+          requestId,
+          path,
+          ok: false,
+          sha256: null,
+          reason: "uninflated",
+        });
+        return;
+      }
+
+      if (typeof fileObj.sha256 === "string" && fileObj.sha256.length > 0) {
+        self.postMessage({
+          type: "FILE_HASHED",
+          requestId,
+          path,
+          ok: true,
+          sha256: fileObj.sha256,
+          reason: null,
+        });
+        return;
+      }
+
+      const textSource =
+        !fileObj.isBinary
+          ? fileObj.rawContent !== null && fileObj.rawContent !== undefined
+            ? fileObj.rawContent
+            : fileObj.content
+          : null;
+
+      if (typeof textSource === "string") {
+        const sha256 = await sha256Hex(new TextEncoder().encode(textSource));
+        fileObj.sha256 = sha256;
+        self.postMessage({
+          type: "FILE_HASHED",
+          requestId,
+          path,
+          ok: true,
+          sha256,
+          reason: null,
+        });
+        return;
+      }
+
+      self.postMessage({
+        type: "FILE_HASHED",
+        requestId,
+        path,
+        ok: false,
+        sha256: null,
+        reason: "uninflated",
       });
     } catch (err) {
       self.postMessage({

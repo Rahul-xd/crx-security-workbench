@@ -6,6 +6,7 @@ import {
   UNPACK_LIMITS,
   isTextExtension,
   extractDnrPathsFromManifestText,
+  getRasterMimeType,
 } from "./engine/crxUnpacker.js";
 import TopBar from "./components/TopBar.jsx";
 import PackageExplorer from "./components/PackageExplorer.jsx";
@@ -163,6 +164,71 @@ async function buildFolderDescriptor(relPath, file, counters, forceTextPaths) {
 
   const basename = cleanRel.slice(cleanRel.lastIndexOf("/") + 1);
   const isExtensionless = !basename.includes(".");
+  const rasterMime = !isWasm ? getRasterMimeType(cleanRel) : null;
+
+  if (isWasm) {
+    if (
+      size <= UNPACK_LIMITS.MAX_WASM_PARSE_BYTES &&
+      counters.loadedBytes + size <= UNPACK_LIMITS.MAX_INFLATED_BYTES
+    ) {
+      counters.loadedBytes += size;
+      const buffer = await file.arrayBuffer();
+      return {
+        path: relPath,
+        isBinary: true,
+        isWasm: true,
+        bytes: size,
+        buffer,
+        skippedReason: null,
+      };
+    }
+
+    const buffer = await file.slice(0, 16).arrayBuffer();
+    return {
+      path: relPath,
+      isBinary: true,
+      isWasm: true,
+      bytes: size,
+      buffer,
+      skippedReason: "binary_magic_skipped_size",
+    };
+  }
+
+  if (rasterMime) {
+    const withinRasterBudget =
+      size <= UNPACK_LIMITS.MAX_RASTER_PREVIEW_BYTES &&
+      counters.cumulativeRasterBytes + size <=
+        UNPACK_LIMITS.MAX_RASTER_PREVIEW_TOTAL_BYTES &&
+      counters.loadedBytes + size <= UNPACK_LIMITS.MAX_INFLATED_BYTES;
+
+    if (withinRasterBudget) {
+      counters.loadedBytes += size;
+      counters.cumulativeRasterBytes += size;
+      const buffer = await file.arrayBuffer();
+      return {
+        path: relPath,
+        isBinary: true,
+        isWasm: false,
+        bytes: size,
+        buffer,
+        skippedReason: null,
+      };
+    }
+
+    const buffer = await file.slice(0, 16).arrayBuffer();
+    return {
+      path: relPath,
+      isBinary: true,
+      isWasm: false,
+      bytes: size,
+      buffer,
+      skippedReason:
+        size > UNPACK_LIMITS.MAX_BINARY_MAGIC_BYTES ||
+        counters.loadedBytes + size > UNPACK_LIMITS.MAX_INFLATED_BYTES
+          ? "binary_magic_skipped_size"
+          : null,
+    };
+  }
 
   if (isExtensionless) {
     if (
@@ -198,26 +264,34 @@ async function buildFolderDescriptor(relPath, file, counters, forceTextPaths) {
     };
   }
 
-  let magicHex = "";
-  if (size > 0) {
-    const sliceBuf = await file.slice(0, 16).arrayBuffer();
-    magicHex = bytesToMagicHex(sliceBuf);
+  const withinMagicCap =
+    size <= UNPACK_LIMITS.MAX_BINARY_MAGIC_BYTES &&
+    counters.loadedBytes + size <= UNPACK_LIMITS.MAX_INFLATED_BYTES;
+  if (withinMagicCap) {
+    counters.loadedBytes += size;
   }
+  const buffer = withinMagicCap
+    ? await file.arrayBuffer()
+    : await file.slice(0, 16).arrayBuffer();
   return {
     path: relPath,
-    bytes: size,
     isBinary: true,
-    isWasm: isWasm || magicHex.startsWith("00 61 73 6D"),
-    magicHex,
-    buffer: null,
-    skippedReason: null,
+    isWasm: false,
+    bytes: size,
+    buffer,
+    skippedReason: withinMagicCap ? null : "binary_magic_skipped_size",
   };
 }
 
 async function buildFolderDescriptors(collectedFiles) {
   const forceTextPaths = await buildForceTextPathsFromFolderFiles(collectedFiles);
   const descriptors = [];
-  const counters = { entryCount: 0, totalBytes: 0, loadedBytes: 0 };
+  const counters = {
+    entryCount: 0,
+    totalBytes: 0,
+    loadedBytes: 0,
+    cumulativeRasterBytes: 0,
+  };
 
   for (let i = 0; i < collectedFiles.length; i++) {
     const { relPath, file } = collectedFiles[i];
