@@ -43,6 +43,12 @@ const RIGHT_PANE_WIDTH_KEY = "right_pane_width";
 const URL_WATCHLIST_STORAGE_KEY = "url_watchlist";
 const URL_WHITELIST_STORAGE_KEY = "url_whitelist";
 const HIDE_SAFE_URLS_STORAGE_KEY = "hide_safe_urls";
+const THEME_STORAGE_KEY = "theme";
+const EXPLORER_COLLAPSED_KEY = "explorer_collapsed";
+const TRIAGE_COLLAPSED_KEY = "triage_collapsed";
+const EDITOR_INDENT_STORAGE_KEY = "editor_indent";
+const EDITOR_FONT_SIZE_STORAGE_KEY = "editor_font_size";
+const MAX_OPEN_TABS = 15;
 
 export const PANE_WIDTH_LIMITS = {
   LEFT_DEFAULT: 310,
@@ -201,6 +207,74 @@ function loadInitialRightPaneWidth() {
     PANE_WIDTH_LIMITS.RIGHT_MAX,
     PANE_WIDTH_LIMITS.RIGHT_DEFAULT
   );
+}
+
+function applyThemeToDocument(theme) {
+  if (typeof document === "undefined" || !document.documentElement) return;
+  document.documentElement.dataset.theme = theme;
+  document.documentElement.classList.toggle("dark", theme === "dark");
+  const metaTheme = document.querySelector('meta[name="theme-color"]');
+  if (metaTheme) {
+    metaTheme.setAttribute("content", theme === "light" ? "#f1f5f9" : "#0b1120");
+  }
+}
+
+function loadInitialTheme() {
+  return storageGet(THEME_STORAGE_KEY, "dark") === "light" ? "light" : "dark";
+}
+
+function loadInitialExplorerCollapsed() {
+  return Boolean(storageGetJson(EXPLORER_COLLAPSED_KEY, false));
+}
+
+function loadInitialTriageCollapsed() {
+  return Boolean(storageGetJson(TRIAGE_COLLAPSED_KEY, false));
+}
+
+function loadInitialEditorIndentSize() {
+  return Number(storageGet(EDITOR_INDENT_STORAGE_KEY, "2")) === 4 ? 4 : 2;
+}
+
+function loadInitialEditorFontSize() {
+  const saved = Number(storageGet(EDITOR_FONT_SIZE_STORAGE_KEY, "13"));
+  return saved === 12 || saved === 14 ? saved : 13;
+}
+
+function orderTabsPinnedFirst(tabs) {
+  const pinned = [];
+  const unpinned = [];
+  for (const tab of tabs) {
+    if (tab.pinned) pinned.push(tab);
+    else unpinned.push(tab);
+  }
+  return [...pinned, ...unpinned];
+}
+
+function ensureTabOpen(openTabs, path, activePath) {
+  if (!path) return openTabs;
+  if (openTabs.some((t) => t.path === path)) {
+    return openTabs;
+  }
+
+  const next = orderTabsPinnedFirst([...openTabs, { path, pinned: false }]);
+
+  while (next.length > MAX_OPEN_TABS) {
+    let evictIdx = next.findIndex(
+      (t) => !t.pinned && t.path !== activePath && t.path !== path
+    );
+    if (evictIdx === -1) {
+      evictIdx = next.findIndex((t) => t.path !== activePath && t.path !== path);
+    }
+    if (evictIdx === -1) {
+      evictIdx = next.findIndex((t) => t.path !== path);
+    }
+    if (evictIdx === -1) {
+      evictIdx = 0;
+    }
+    next.splice(evictIdx, 1);
+  }
+
+  return next;
 }
 
 function loadInitialSelectionRules() {
@@ -393,6 +467,16 @@ export const useWorkbenchStore = create((set, get) => ({
   activePermissionAudit: null,
   leftPaneWidth: loadInitialLeftPaneWidth(),
   rightPaneWidth: loadInitialRightPaneWidth(),
+  theme: loadInitialTheme(),
+  explorerCollapsed: loadInitialExplorerCollapsed(),
+  triageCollapsed: loadInitialTriageCollapsed(),
+  codeFocusMode: false,
+  preFocusPaneState: null,
+  editorIndentSize: loadInitialEditorIndentSize(),
+  editorFontSize: loadInitialEditorFontSize(),
+  openTabs: [],
+  focusedPane: "editor", // "explorer" | "editor" | "triage"
+  shortcutsModalOpen: false,
   globalSearchQuery: "",
   globalSearchOptions: { ...DEFAULT_GLOBAL_SEARCH_OPTIONS },
   globalSearchResults: null,
@@ -417,6 +501,7 @@ export const useWorkbenchStore = create((set, get) => ({
       globalSearchQuery: "",
       globalSearchResults: null,
       globalSearchError: null,
+      openTabs: [],
       jumpBackStack: [],
       fileHashesByPath: {},
       jumpForwardStack: [],
@@ -461,6 +546,7 @@ export const useWorkbenchStore = create((set, get) => ({
         selectedPaths,
         tokenStats,
         activePath,
+        openTabs: activePath ? [{ path: activePath, pinned: false }] : [],
         activeViewMode: "canonical",
         busyFilePath: null,
         fileActionNotice: null,
@@ -509,6 +595,7 @@ export const useWorkbenchStore = create((set, get) => ({
       globalSearchQuery: "",
       globalSearchResults: null,
       globalSearchError: null,
+      openTabs: [],
       jumpBackStack: [],
       fileHashesByPath: {},
       jumpForwardStack: [],
@@ -550,6 +637,7 @@ export const useWorkbenchStore = create((set, get) => ({
         selectedPaths,
         tokenStats,
         activePath,
+        openTabs: activePath ? [{ path: activePath, pinned: false }] : [],
         activeViewMode: "canonical",
         busyFilePath: null,
         fileActionNotice: null,
@@ -583,6 +671,7 @@ export const useWorkbenchStore = create((set, get) => ({
   closeCurrentPackage: async () => {
     activeRunCounter += 1;
     searchRunCounter += 1;
+    const { codeFocusMode, preFocusPaneState } = get();
     set({
       report: null,
       runtime: null,
@@ -592,6 +681,15 @@ export const useWorkbenchStore = create((set, get) => ({
       selectedPaths: new Set(),
       tokenStats: EMPTY_TOKEN_STATS,
       activePath: null,
+      openTabs: [],
+      codeFocusMode: false,
+      preFocusPaneState: null,
+      ...(codeFocusMode
+        ? {
+            explorerCollapsed: preFocusPaneState?.explorerCollapsed ?? false,
+            triageCollapsed: preFocusPaneState?.triageCollapsed ?? false,
+          }
+        : {}),
       activeViewMode: "canonical",
       busyFilePath: null,
       fileActionNotice: null,
@@ -626,12 +724,13 @@ export const useWorkbenchStore = create((set, get) => ({
   clearFileActionNotice: () => set({ fileActionNotice: null }),
 
   setActivePath: (path) => {
-    const { report } = get();
+    const { report, openTabs } = get();
     if (!report) return;
     const exists = report.files.some((f) => f.path === path);
     if (!exists) return;
     set({
       activePath: path,
+      openTabs: ensureTabOpen(openTabs, path, path),
       activeViewMode: "canonical",
       jumpTarget: null,
       fileActionNotice: null,
@@ -702,6 +801,164 @@ export const useWorkbenchStore = create((set, get) => ({
     });
   },
 
+  setTheme: (next) => {
+    const normalized = next === "light" ? "light" : "dark";
+    applyThemeToDocument(normalized);
+    storageSet(THEME_STORAGE_KEY, normalized);
+    set({ theme: normalized });
+  },
+
+  toggleTheme: () => {
+    const next = get().theme === "light" ? "dark" : "light";
+    get().setTheme(next);
+  },
+
+  setExplorerCollapsed: (collapsed) => {
+    const next = Boolean(collapsed);
+    storageSetJson(EXPLORER_COLLAPSED_KEY, next);
+    set((state) => ({
+      explorerCollapsed: next,
+      ...(state.codeFocusMode
+        ? { codeFocusMode: false, preFocusPaneState: null }
+        : {}),
+      focusedPane:
+        next && state.focusedPane === "explorer" ? "editor" : state.focusedPane,
+    }));
+  },
+
+  setTriageCollapsed: (collapsed) => {
+    const next = Boolean(collapsed);
+    storageSetJson(TRIAGE_COLLAPSED_KEY, next);
+    set((state) => ({
+      triageCollapsed: next,
+      ...(state.codeFocusMode
+        ? { codeFocusMode: false, preFocusPaneState: null }
+        : {}),
+      focusedPane:
+        next && state.focusedPane === "triage" ? "editor" : state.focusedPane,
+    }));
+  },
+
+  toggleExplorerCollapsed: () => {
+    get().setExplorerCollapsed(!get().explorerCollapsed);
+  },
+
+  toggleTriageCollapsed: () => {
+    get().setTriageCollapsed(!get().triageCollapsed);
+  },
+
+  toggleCodeFocusMode: () => {
+    const { codeFocusMode, explorerCollapsed, triageCollapsed, preFocusPaneState } =
+      get();
+    if (!codeFocusMode) {
+      set({
+        codeFocusMode: true,
+        preFocusPaneState: { explorerCollapsed, triageCollapsed },
+        explorerCollapsed: true,
+        triageCollapsed: true,
+        focusedPane: "editor",
+      });
+      return;
+    }
+
+    set({
+      codeFocusMode: false,
+      explorerCollapsed: preFocusPaneState?.explorerCollapsed ?? false,
+      triageCollapsed: preFocusPaneState?.triageCollapsed ?? false,
+      preFocusPaneState: null,
+    });
+  },
+
+  cycleEditorIndentSize: () => {
+    const next = get().editorIndentSize === 2 ? 4 : 2;
+    storageSet(EDITOR_INDENT_STORAGE_KEY, String(next));
+    set({ editorIndentSize: next });
+  },
+
+  cycleEditorFontSize: () => {
+    const current = get().editorFontSize;
+    const next = current === 12 ? 13 : current === 13 ? 14 : 12;
+    storageSet(EDITOR_FONT_SIZE_STORAGE_KEY, String(next));
+    set({ editorFontSize: next });
+  },
+
+  closeTab: (path) => {
+    const { openTabs, activePath } = get();
+    const idx = openTabs.findIndex((t) => t.path === path);
+    if (idx === -1) return;
+
+    const nextTabs = openTabs.filter((t) => t.path !== path);
+    if (activePath !== path) {
+      set({ openTabs: nextTabs });
+      return;
+    }
+
+    const nextActive =
+      nextTabs.length === 0
+        ? null
+        : nextTabs[Math.min(idx, nextTabs.length - 1)].path;
+
+    set({
+      openTabs: nextTabs,
+      activePath: nextActive,
+      activeViewMode: "canonical",
+      jumpTarget: null,
+      fileActionNotice: null,
+    });
+  },
+
+  closeOtherTabs: (keepPath) => {
+    const { openTabs, activePath } = get();
+    if (openTabs.length === 0) return;
+
+    const nextTabs = orderTabsPinnedFirst(
+      openTabs.filter((t) => t.path === keepPath || t.pinned)
+    );
+
+    const activeStillOpen = nextTabs.some((t) => t.path === activePath);
+    if (activeStillOpen) {
+      set({ openTabs: nextTabs });
+      return;
+    }
+
+    const keepStillOpen = nextTabs.some((t) => t.path === keepPath);
+    const nextActive = keepStillOpen
+      ? keepPath
+      : (nextTabs[0]?.path ?? null);
+
+    set({
+      openTabs: nextTabs,
+      activePath: nextActive,
+      activeViewMode: "canonical",
+      jumpTarget: null,
+      fileActionNotice: null,
+    });
+  },
+
+  togglePinTab: (path) => {
+    const { openTabs } = get();
+    if (!openTabs.some((t) => t.path === path)) return;
+
+    const toggled = openTabs.map((t) =>
+      t.path === path ? { ...t, pinned: !t.pinned } : t
+    );
+    set({ openTabs: orderTabsPinnedFirst(toggled) });
+  },
+
+  setFocusedPane: (pane) => {
+    if (pane !== "explorer" && pane !== "editor" && pane !== "triage") return;
+    if (get().focusedPane === pane) return;
+    set({ focusedPane: pane });
+  },
+
+  setShortcutsModalOpen: (open) => {
+    set({ shortcutsModalOpen: Boolean(open) });
+  },
+
+  toggleShortcutsModal: () => {
+    set((s) => ({ shortcutsModalOpen: !s.shortcutsModalOpen }));
+  },
+
   pushJumpHistory: (fromPath, fromLine) => {
     if (!fromPath) return;
     const { jumpBackStack } = get();
@@ -713,7 +970,14 @@ export const useWorkbenchStore = create((set, get) => ({
   },
 
   navigateJumpBack: (currentPath, currentLine) => {
-    const { report, jumpBackStack, jumpForwardStack, activePath, jumpTarget } = get();
+    const {
+      report,
+      jumpBackStack,
+      jumpForwardStack,
+      activePath,
+      jumpTarget,
+      openTabs,
+    } = get();
     if (!report || jumpBackStack.length === 0) return;
 
     const existingPaths = new Set(report.files.map((f) => f.path));
@@ -750,6 +1014,7 @@ export const useWorkbenchStore = create((set, get) => ({
       jumpBackStack: nextBack,
       jumpForwardStack: nextForward,
       activePath: target.path,
+      openTabs: ensureTabOpen(openTabs, target.path, target.path),
       activeViewMode: "canonical",
       fileActionNotice: null,
       jumpTarget: {
@@ -761,7 +1026,14 @@ export const useWorkbenchStore = create((set, get) => ({
   },
 
   navigateJumpForward: (currentPath, currentLine) => {
-    const { report, jumpBackStack, jumpForwardStack, activePath, jumpTarget } = get();
+    const {
+      report,
+      jumpBackStack,
+      jumpForwardStack,
+      activePath,
+      jumpTarget,
+      openTabs,
+    } = get();
     if (!report || jumpForwardStack.length === 0) return;
 
     const existingPaths = new Set(report.files.map((f) => f.path));
@@ -798,6 +1070,7 @@ export const useWorkbenchStore = create((set, get) => ({
       jumpBackStack: nextBack,
       jumpForwardStack: nextForward,
       activePath: target.path,
+      openTabs: ensureTabOpen(openTabs, target.path, target.path),
       activeViewMode: "canonical",
       fileActionNotice: null,
       jumpTarget: {
@@ -809,7 +1082,14 @@ export const useWorkbenchStore = create((set, get) => ({
   },
 
   jumpToLocation: (path, line, origin = null) => {
-    const { report, activePath, jumpTarget, jumpBackStack, jumpForwardStack } = get();
+    const {
+      report,
+      activePath,
+      jumpTarget,
+      jumpBackStack,
+      jumpForwardStack,
+      openTabs,
+    } = get();
     if (!report) return;
     const targetFile = report.files.find((f) => f.path === path);
     if (!targetFile) return;
@@ -833,6 +1113,7 @@ export const useWorkbenchStore = create((set, get) => ({
 
     set({
       activePath: path,
+      openTabs: ensureTabOpen(openTabs, path, path),
       activeViewMode: "canonical",
       fileActionNotice: null,
       jumpBackStack: nextBack,
@@ -1200,6 +1481,7 @@ export const useWorkbenchStore = create((set, get) => ({
   auditPermission: async (permission, scope = "core") => {
     const state = get();
     if (!state.report || !permission) return;
+    if (get().triageCollapsed) get().setTriageCollapsed(false);
 
     const rule = getPermissionRule(permission);
     const validScope = scope === "all" || scope === "selected" ? scope : "core";

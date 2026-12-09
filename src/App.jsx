@@ -1,6 +1,9 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 import { Upload, FolderOpen, Shield, X, RefreshCw } from "lucide-react";
-import { useWorkbenchStore, PANE_WIDTH_LIMITS } from "./store/useWorkbenchStore.js";
+import {
+  useWorkbenchStore,
+  PANE_WIDTH_LIMITS,
+} from "./store/useWorkbenchStore.js";
 import { terminateAnalysisWorker } from "./worker/workerClient.js";
 import {
   UNPACK_LIMITS,
@@ -9,6 +12,8 @@ import {
   getRasterMimeType,
 } from "./engine/crxUnpacker.js";
 import TopBar from "./components/TopBar.jsx";
+import StatusBar from "./components/StatusBar.jsx";
+import ShortcutsModal from "./components/ShortcutsModal.jsx";
 import PackageExplorer from "./components/PackageExplorer.jsx";
 import CodeViewer from "./components/CodeViewer.jsx";
 import TriagePanel from "./components/TriagePanel.jsx";
@@ -17,7 +22,7 @@ const SKIP_TRAVERSAL_DIR_NAMES = new Set([".git", "node_modules"]);
 const SKIP_TRAVERSAL_PATH_RE = /(?:^|\/)(?:\.git|node_modules)\//i;
 const ARCHIVE_EXT_RE = /\.(crx|zip)$/i;
 const WASM_EXT_RE = /\.wasm$/i;
-const MIN_CENTER_PANE_WIDTH = 320;
+const MIN_CENTER_PANE_WIDTH = 360;
 const MAX_MANIFEST_PEEK_BYTES = 2 * 1024 * 1024;
 
 function bytesToMagicHex(arrayBuffer) {
@@ -78,8 +83,10 @@ async function buildForceTextPathsFromFolderFiles(collectedFiles) {
     if (!clean) continue;
 
     const segments = clean.split("/");
-    const isRootManifest = segments.length === 1 && segments[0] === "manifest.json";
-    const isWrappedManifest = segments.length === 2 && segments[1] === "manifest.json";
+    const isRootManifest =
+      segments.length === 1 && segments[0] === "manifest.json";
+    const isWrappedManifest =
+      segments.length === 2 && segments[1] === "manifest.json";
     if (!isRootManifest && !isWrappedManifest) continue;
 
     const size = Number(item.file.size) || 0;
@@ -118,7 +125,9 @@ async function buildForceTextPathsFromFolderFiles(collectedFiles) {
 async function buildFolderDescriptor(relPath, file, counters, forceTextPaths) {
   counters.entryCount += 1;
   if (counters.entryCount > UNPACK_LIMITS.MAX_ENTRIES) {
-    throw new Error(`Folder exceeds maximum entry limit (${UNPACK_LIMITS.MAX_ENTRIES}).`);
+    throw new Error(
+      `Folder exceeds maximum entry limit (${UNPACK_LIMITS.MAX_ENTRIES}).`
+    );
   }
 
   const size = Number(file.size) || 0;
@@ -284,7 +293,8 @@ async function buildFolderDescriptor(relPath, file, counters, forceTextPaths) {
 }
 
 async function buildFolderDescriptors(collectedFiles) {
-  const forceTextPaths = await buildForceTextPathsFromFolderFiles(collectedFiles);
+  const forceTextPaths =
+    await buildForceTextPathsFromFolderFiles(collectedFiles);
   const descriptors = [];
   const counters = {
     entryCount: 0,
@@ -295,7 +305,12 @@ async function buildFolderDescriptors(collectedFiles) {
 
   for (let i = 0; i < collectedFiles.length; i++) {
     const { relPath, file } = collectedFiles[i];
-    const descriptor = await buildFolderDescriptor(relPath, file, counters, forceTextPaths);
+    const descriptor = await buildFolderDescriptor(
+      relPath,
+      file,
+      counters,
+      forceTextPaths
+    );
     descriptors.push(descriptor);
   }
 
@@ -321,7 +336,9 @@ async function collectFromFileSystemEntries(rootEntries) {
       const relPath = prefix ? `${prefix}/${entry.name}` : entry.name;
       if (SKIP_TRAVERSAL_PATH_RE.test(relPath)) return;
       if (collectedFiles.length >= UNPACK_LIMITS.MAX_ENTRIES) {
-        throw new Error(`Folder exceeds maximum entry limit (${UNPACK_LIMITS.MAX_ENTRIES}).`);
+        throw new Error(
+          `Folder exceeds maximum entry limit (${UNPACK_LIMITS.MAX_ENTRIES}).`
+        );
       }
       const file = await fileEntryToFile(entry);
       collectedFiles.push({ relPath, file });
@@ -341,7 +358,10 @@ async function collectFromFileList(fileList) {
 
   const files = Array.from(fileList || []);
   for (const file of files) {
-    const rawRel = (file.webkitRelativePath || file.name || "").replace(/\\/g, "/");
+    const rawRel = (file.webkitRelativePath || file.name || "").replace(
+      /\\/g,
+      "/"
+    );
     if (!rawRel || SKIP_TRAVERSAL_PATH_RE.test(rawRel)) continue;
 
     if (folderName === "unpacked-extension" && rawRel.includes("/")) {
@@ -383,6 +403,10 @@ export default function App() {
   const error = useWorkbenchStore((s) => s.error);
   const leftPaneWidth = useWorkbenchStore((s) => s.leftPaneWidth);
   const rightPaneWidth = useWorkbenchStore((s) => s.rightPaneWidth);
+  const explorerCollapsed = useWorkbenchStore((s) => s.explorerCollapsed);
+  const triageCollapsed = useWorkbenchStore((s) => s.triageCollapsed);
+  const focusedPane = useWorkbenchStore((s) => s.focusedPane);
+  const codeFocusMode = useWorkbenchStore((s) => s.codeFocusMode);
 
   const analyzeFile = useWorkbenchStore((s) => s.analyzeFile);
   const analyzeFolderFiles = useWorkbenchStore((s) => s.analyzeFolderFiles);
@@ -391,6 +415,18 @@ export default function App() {
   const setLeftPaneWidth = useWorkbenchStore((s) => s.setLeftPaneWidth);
   const setRightPaneWidth = useWorkbenchStore((s) => s.setRightPaneWidth);
   const resetPaneWidths = useWorkbenchStore((s) => s.resetPaneWidths);
+  const setFocusedPane = useWorkbenchStore((s) => s.setFocusedPane);
+  const toggleExplorerCollapsed = useWorkbenchStore(
+    (s) => s.toggleExplorerCollapsed
+  );
+  const toggleTriageCollapsed = useWorkbenchStore(
+    (s) => s.toggleTriageCollapsed
+  );
+  const setExplorerCollapsed = useWorkbenchStore((s) => s.setExplorerCollapsed);
+  const setTriageCollapsed = useWorkbenchStore((s) => s.setTriageCollapsed);
+  const closeTab = useWorkbenchStore((s) => s.closeTab);
+  const toggleShortcutsModal = useWorkbenchStore((s) => s.toggleShortcutsModal);
+  const toggleCodeFocusMode = useWorkbenchStore((s) => s.toggleCodeFocusMode);
 
   const archiveInputRef = useRef(null);
   const folderInputRef = useRef(null);
@@ -489,7 +525,9 @@ export default function App() {
       const items = Array.from(e.dataTransfer?.items ?? []);
       const fsEntries = items
         .map((item) =>
-          typeof item.webkitGetAsEntry === "function" ? item.webkitGetAsEntry() : null
+          typeof item.webkitGetAsEntry === "function"
+            ? item.webkitGetAsEntry()
+            : null
         )
         .filter(Boolean);
 
@@ -542,7 +580,74 @@ export default function App() {
   useEffect(() => {
     const onKeyDown = (e) => {
       const store = useWorkbenchStore.getState();
+
+      // ? -> Toggle Shortcuts Cheatsheet (outside form inputs & CodeMirror, no Ctrl/Meta/Alt)
+      if (
+        e.key === "?" &&
+        !e.ctrlKey &&
+        !e.metaKey &&
+        !e.altKey &&
+        !isFormInputElement(e.target) &&
+        !isInsideCodeMirror(e.target)
+      ) {
+        e.preventDefault();
+        toggleShortcutsModal();
+        return;
+      }
+
+      // Ctrl+B / Cmd+B -> Toggle Package Explorer pane
+      if (
+        (e.ctrlKey || e.metaKey) &&
+        !e.altKey &&
+        !e.shiftKey &&
+        e.key.toLowerCase() === "b"
+      ) {
+        e.preventDefault();
+        toggleExplorerCollapsed();
+        return;
+      }
+
+      // Ctrl+Alt+B / Cmd+Alt+B -> Toggle Triage Panel pane
+      if (
+        (e.ctrlKey || e.metaKey) &&
+        e.altKey &&
+        !e.shiftKey &&
+        e.key.toLowerCase() === "b"
+      ) {
+        e.preventDefault();
+        toggleTriageCollapsed();
+        return;
+      }
+
       if (!store.report) return;
+
+      // Alt+Z -> Toggle Fullscreen / Code Focus Mode
+      if (
+        e.altKey &&
+        !e.ctrlKey &&
+        !e.metaKey &&
+        !e.shiftKey &&
+        e.key.toLowerCase() === "z"
+      ) {
+        e.preventDefault();
+        toggleCodeFocusMode();
+        return;
+      }
+
+      // Alt+W (NEVER Ctrl+W) -> Close active tab
+      if (
+        e.altKey &&
+        !e.ctrlKey &&
+        !e.metaKey &&
+        !e.shiftKey &&
+        e.key.toLowerCase() === "w"
+      ) {
+        if (store.activePath) {
+          e.preventDefault();
+          closeTab(store.activePath);
+        }
+        return;
+      }
 
       // Alt+Left / Alt+Right -> Jump History Back/Forward (prevent Chrome browser navigation)
       if (
@@ -557,7 +662,9 @@ export default function App() {
           direction: e.key === "ArrowLeft" ? "back" : "forward",
           handled: false,
         };
-        window.dispatchEvent(new CustomEvent("charlotte:jump-history", { detail }));
+        window.dispatchEvent(
+          new CustomEvent("charlotte:jump-history", { detail })
+        );
         if (!detail.handled) {
           if (detail.direction === "back") {
             store.navigateJumpBack();
@@ -568,11 +675,26 @@ export default function App() {
         return;
       }
 
-      // Ctrl+Shift+F / Cmd+Shift+F -> open Global Search tab & focus input
-      if ((e.ctrlKey || e.metaKey) && e.shiftKey && e.key.toLowerCase() === "f") {
+      // Ctrl+Shift+F / Cmd+Shift+F -> auto-uncollapse Triage, open Global Search & focus input
+      if (
+        (e.ctrlKey || e.metaKey) &&
+        e.shiftKey &&
+        e.key.toLowerCase() === "f"
+      ) {
         e.preventDefault();
+        const wasCollapsed = store.triageCollapsed;
+        if (wasCollapsed) {
+          setTriageCollapsed(false);
+        }
         store.setRightTab("search");
-        window.dispatchEvent(new CustomEvent("crx-wb:focus-global-search"));
+        setFocusedPane("triage");
+        if (wasCollapsed) {
+          requestAnimationFrame(() => {
+            window.dispatchEvent(new CustomEvent("crx-wb:focus-global-search"));
+          });
+        } else {
+          window.dispatchEvent(new CustomEvent("crx-wb:focus-global-search"));
+        }
         return;
       }
 
@@ -594,12 +716,23 @@ export default function App() {
 
       if (e.key === "/") {
         e.preventDefault();
-        const searchInput =
-          document.querySelector('input[data-explorer-search="true"]') ||
-          document.querySelector('input[placeholder^="Filter paths"]');
-        if (searchInput instanceof HTMLInputElement) {
-          searchInput.focus();
-          searchInput.select();
+        const focusExplorerSearch = () => {
+          const searchInput =
+            document.querySelector('input[data-explorer-search="true"]') ||
+            document.querySelector('input[placeholder^="Filter paths"]');
+          if (searchInput instanceof HTMLInputElement) {
+            searchInput.focus();
+            searchInput.select();
+          }
+        };
+
+        if (store.explorerCollapsed) {
+          setExplorerCollapsed(false);
+          setFocusedPane("explorer");
+          requestAnimationFrame(focusExplorerSearch);
+        } else {
+          setFocusedPane("explorer");
+          focusExplorerSearch();
         }
         return;
       }
@@ -618,7 +751,9 @@ export default function App() {
 
       if (e.key === "ArrowUp" || e.key === "ArrowDown") {
         e.preventDefault();
-        const rowEls = Array.from(document.querySelectorAll("[data-file-path]"));
+        const rowEls = Array.from(
+          document.querySelectorAll("[data-file-path]")
+        );
         const delta = e.key === "ArrowDown" ? 1 : -1;
 
         if (rowEls.length > 0) {
@@ -640,7 +775,6 @@ export default function App() {
           return;
         }
 
-        // Fallback if Explorer rows lack data-file-path
         const files = store.report.files ?? [];
         if (files.length === 0) return;
         const idx = files.findIndex((f) => f.path === store.activePath);
@@ -665,7 +799,16 @@ export default function App() {
 
     window.addEventListener("keydown", onKeyDown);
     return () => window.removeEventListener("keydown", onKeyDown);
-  }, []);
+  }, [
+    closeTab,
+    setExplorerCollapsed,
+    setFocusedPane,
+    setTriageCollapsed,
+    toggleExplorerCollapsed,
+    toggleCodeFocusMode,
+    toggleShortcutsModal,
+    toggleTriageCollapsed,
+  ]);
 
   // Pointer-capture pane splitter handlers (local state at 60 FPS; commit to storage on pointerup)
   const startPaneResize = (side) => (e) => {
@@ -696,28 +839,44 @@ export default function App() {
 
     const dx = e.clientX - session.startX;
     if (session.side === "left") {
+      const effectiveRight = triageCollapsed ? 0 : rightPaneWidth;
+      const splitterOverhead = triageCollapsed ? 5 : 10;
       const dynamicMax = Math.max(
         PANE_WIDTH_LIMITS.LEFT_MIN,
         Math.min(
           PANE_WIDTH_LIMITS.LEFT_MAX,
-          window.innerWidth - rightPaneWidth - MIN_CENTER_PANE_WIDTH - 10
+          window.innerWidth -
+            effectiveRight -
+            MIN_CENTER_PANE_WIDTH -
+            splitterOverhead
         )
       );
       const next = Math.round(
-        Math.min(dynamicMax, Math.max(PANE_WIDTH_LIMITS.LEFT_MIN, session.startWidth + dx))
+        Math.min(
+          dynamicMax,
+          Math.max(PANE_WIDTH_LIMITS.LEFT_MIN, session.startWidth + dx)
+        )
       );
       session.latestWidth = next;
       setLiveLeftWidth(next);
     } else {
+      const effectiveLeft = explorerCollapsed ? 0 : leftPaneWidth;
+      const splitterOverhead = explorerCollapsed ? 5 : 10;
       const dynamicMax = Math.max(
         PANE_WIDTH_LIMITS.RIGHT_MIN,
         Math.min(
           PANE_WIDTH_LIMITS.RIGHT_MAX,
-          window.innerWidth - leftPaneWidth - MIN_CENTER_PANE_WIDTH - 10
+          window.innerWidth -
+            effectiveLeft -
+            MIN_CENTER_PANE_WIDTH -
+            splitterOverhead
         )
       );
       const next = Math.round(
-        Math.min(dynamicMax, Math.max(PANE_WIDTH_LIMITS.RIGHT_MIN, session.startWidth - dx))
+        Math.min(
+          dynamicMax,
+          Math.max(PANE_WIDTH_LIMITS.RIGHT_MIN, session.startWidth - dx)
+        )
       );
       session.latestWidth = next;
       setLiveRightWidth(next);
@@ -748,8 +907,16 @@ export default function App() {
   const displayedLeftWidth = liveLeftWidth ?? leftPaneWidth;
   const displayedRightWidth = liveRightWidth ?? rightPaneWidth;
 
+  const gridTemplateColumns = !explorerCollapsed && !triageCollapsed
+    ? `${displayedLeftWidth}px 5px minmax(${MIN_CENTER_PANE_WIDTH}px, 1fr) 5px ${displayedRightWidth}px`
+    : explorerCollapsed && !triageCollapsed
+      ? `minmax(${MIN_CENTER_PANE_WIDTH}px, 1fr) 5px ${displayedRightWidth}px`
+      : !explorerCollapsed && triageCollapsed
+        ? `${displayedLeftWidth}px 5px minmax(${MIN_CENTER_PANE_WIDTH}px, 1fr)`
+        : `minmax(${MIN_CENTER_PANE_WIDTH}px, 1fr)`;
+
   return (
-    <div className="flex h-screen w-screen flex-col overflow-hidden bg-slate-950 text-slate-200">
+    <div className="flex h-screen w-screen flex-col overflow-hidden bg-wb-base text-wb-text">
       <input
         ref={archiveInputRef}
         type="file"
@@ -767,38 +934,41 @@ export default function App() {
       />
 
       {isDraggingFile && (
-        <div className="pointer-events-none fixed inset-0 z-50 flex items-center justify-center border-4 border-dashed border-sky-400 bg-slate-950/90">
+        <div className="pointer-events-none fixed inset-0 z-50 flex items-center justify-center border-4 border-dashed border-wb-accent bg-wb-base/90">
           <div className="flex flex-col items-center gap-3 text-center">
-            <Upload className="h-10 w-10 text-sky-400" />
-            <p className="text-lg font-semibold text-sky-200">
+            <Upload className="h-10 w-10 text-wb-accent" />
+            <p className="text-lg font-semibold text-wb-text">
               Drop a .CRX, .ZIP, or Unpacked Extension Folder
             </p>
-            <p className="text-xs text-slate-400">
-              Zero uploads — unpacking, AST scanning, Trojan checks, and XML bundling stay in browser RAM
+            <p className="text-xs text-wb-text-secondary">
+              Zero uploads — unpacking, AST scanning, Trojan checks, and XML
+              bundling stay in browser RAM
             </p>
           </div>
         </div>
       )}
 
-      <TopBar
-        onOpenArchivePicker={openArchivePicker}
-        onOpenFolderPicker={openFolderPicker}
-      />
+      {!codeFocusMode && (
+        <TopBar
+          onOpenArchivePicker={openArchivePicker}
+          onOpenFolderPicker={openFolderPicker}
+        />
+      )}
 
       {isAnalyzing && (
-        <div className="shrink-0 border-b border-slate-800 bg-slate-900 px-4 py-1.5">
-          <div className="mb-1 flex items-center justify-between text-xs text-sky-300">
+        <div className="shrink-0 border-b border-wb-border bg-wb-chrome px-4 py-1.5">
+          <div className="mb-1 flex items-center justify-between text-xs text-wb-accent-text">
             <span className="flex items-center gap-2 font-medium">
               <RefreshCw className="h-3.5 w-3.5 animate-spin" />
               <span>{progress?.detail || "Analyzing package..."}</span>
             </span>
-            <span className="font-mono text-[11px] text-slate-400">
+            <span className="font-mono text-[11px] text-wb-text-secondary">
               {progressPercent}%
             </span>
           </div>
-          <div className="h-1.5 w-full overflow-hidden rounded-full bg-slate-800">
+          <div className="h-1.5 w-full overflow-hidden rounded-full bg-wb-surface">
             <div
-              className="h-full bg-sky-500 transition-all duration-150"
+              className="h-full bg-wb-accent transition-all duration-150"
               style={{ width: `${progressPercent}%` }}
             />
           </div>
@@ -806,12 +976,12 @@ export default function App() {
       )}
 
       {error && (
-        <div className="flex shrink-0 items-center justify-between gap-3 border-b border-red-900/80 bg-red-950/80 px-4 py-2 text-xs text-red-200">
+        <div className="wb-banner-danger flex shrink-0 items-center justify-between gap-3 border-x-0 border-t-0 px-4 py-2 text-xs">
           <span className="font-mono break-all">{error}</span>
           <button
             type="button"
             onClick={clearError}
-            className="shrink-0 rounded p-1 text-red-300 hover:bg-red-900/60 hover:text-white"
+            className="shrink-0 rounded p-1 transition-opacity hover:opacity-75"
             title="Dismiss error"
           >
             <X className="h-3.5 w-3.5" />
@@ -820,7 +990,7 @@ export default function App() {
       )}
 
       {!report ? (
-        <main className="flex flex-1 items-center justify-center p-6">
+        <main className="flex min-h-0 flex-1 items-center justify-center p-6">
           <div
             role="button"
             tabIndex={0}
@@ -831,19 +1001,19 @@ export default function App() {
                 openArchivePicker();
               }
             }}
-            className="flex w-full max-w-xl cursor-pointer flex-col items-center gap-4 rounded-xl border-2 border-dashed border-slate-700 bg-slate-900/60 px-8 py-12 text-center transition hover:border-sky-500 hover:bg-slate-900"
+            className="flex w-full max-w-xl cursor-pointer flex-col items-center gap-4 rounded-xl border-2 border-dashed border-wb-border bg-wb-panel/70 px-8 py-12 text-center transition hover:border-wb-accent hover:bg-wb-panel"
           >
-            <div className="flex h-14 w-14 items-center justify-center rounded-full border border-sky-500/30 bg-sky-500/10 text-sky-400">
+            <div className="flex h-14 w-14 items-center justify-center rounded-full border border-wb-accent/30 bg-wb-accent-soft text-wb-accent-text">
               <Shield className="h-7 w-7" />
             </div>
             <div>
-              <h1 className="text-base font-semibold text-slate-100">
+              <h1 className="text-base font-semibold text-wb-text">
                 Drop a Chrome Extension (.crx, .zip, or unpacked folder)
               </h1>
-              <p className="mt-1.5 text-xs leading-relaxed text-slate-400">
-                100% client-side CRX3/CRX2 unpacking, priority-grouped explorer, MV3 DNR ruleset
-                auditor, vendor/locale Trojan API scanning, Acorn AST cross-context tracing, and
-                Gemini XML bundling.
+              <p className="mt-1.5 text-xs leading-relaxed text-wb-text-secondary">
+                100% client-side CRX3/CRX2 unpacking, priority-grouped explorer,
+                MV3 DNR ruleset auditor, vendor/locale Trojan API scanning,
+                Acorn AST cross-context tracing, and Gemini XML bundling.
               </p>
             </div>
             <div className="mt-1 flex flex-wrap items-center justify-center gap-2.5">
@@ -854,7 +1024,7 @@ export default function App() {
                   e.stopPropagation();
                   openArchivePicker();
                 }}
-                className="inline-flex items-center gap-2 rounded-md bg-sky-600 px-4 py-2 text-xs font-semibold text-white hover:bg-sky-500 disabled:cursor-not-allowed disabled:opacity-50"
+                className="inline-flex items-center gap-2 rounded-md bg-wb-accent px-4 py-2 text-xs font-semibold text-white transition-opacity hover:opacity-90 disabled:cursor-not-allowed disabled:opacity-50"
               >
                 <Upload className="h-3.5 w-3.5" />
                 <span>{isAnalyzing ? "Analyzing..." : "Open .CRX / .ZIP"}</span>
@@ -867,9 +1037,9 @@ export default function App() {
                   e.stopPropagation();
                   openFolderPicker();
                 }}
-                className="inline-flex items-center gap-2 rounded-md border border-slate-700 bg-slate-800 px-4 py-2 text-xs font-semibold text-slate-200 hover:bg-slate-700 disabled:cursor-not-allowed disabled:opacity-50"
+                className="inline-flex items-center gap-2 rounded-md border border-wb-border bg-wb-surface px-4 py-2 text-xs font-semibold text-wb-text transition-colors hover:bg-wb-elevated disabled:cursor-not-allowed disabled:opacity-50"
               >
-                <FolderOpen className="h-3.5 w-3.5 text-sky-400" />
+                <FolderOpen className="h-3.5 w-3.5 text-wb-accent-text" />
                 <span>Open Unpacked Folder</span>
               </button>
             </div>
@@ -880,51 +1050,99 @@ export default function App() {
           className={`grid min-h-0 flex-1 overflow-hidden ${
             activeResizeSide ? "select-none" : ""
           }`}
-          style={{
-            gridTemplateColumns: `${displayedLeftWidth}px 5px minmax(${MIN_CENTER_PANE_WIDTH}px, 1fr) 5px ${displayedRightWidth}px`,
-          }}
+          style={{ gridTemplateColumns }}
         >
-          <PackageExplorer />
+          {!explorerCollapsed && (
+            <>
+              <div
+                onMouseDownCapture={() => setFocusedPane("explorer")}
+                className={`relative flex min-h-0 min-w-0 flex-col overflow-hidden ${
+                  focusedPane === "explorer" ? "wb-pane-focused" : ""
+                }`}
+              >
+                {focusedPane === "explorer" && (
+                  <div
+                    aria-hidden="true"
+                    className="wb-pane-focused pointer-events-none absolute inset-0 z-20"
+                  />
+                )}
+                <PackageExplorer />
+              </div>
+
+              <div
+                role="separator"
+                aria-orientation="vertical"
+                aria-label="Resize Package Explorer pane"
+                title="Drag to resize · Double-click to reset pane widths"
+                onPointerDown={startPaneResize("left")}
+                onPointerMove={handlePanePointerMove}
+                onPointerUp={finishPaneResize}
+                onPointerCancel={finishPaneResize}
+                onDoubleClick={resetPaneWidths}
+                className={`cursor-col-resize transition-colors ${
+                  activeResizeSide === "left"
+                    ? "bg-wb-accent"
+                    : "bg-wb-border hover:bg-wb-accent/70"
+                }`}
+              />
+            </>
+          )}
 
           <div
-            role="separator"
-            aria-orientation="vertical"
-            aria-label="Resize Package Explorer pane"
-            title="Drag to resize · Double-click to reset pane widths"
-            onPointerDown={startPaneResize("left")}
-            onPointerMove={handlePanePointerMove}
-            onPointerUp={finishPaneResize}
-            onPointerCancel={finishPaneResize}
-            onDoubleClick={resetPaneWidths}
-            className={`cursor-col-resize transition-colors ${
-              activeResizeSide === "left"
-                ? "bg-sky-500"
-                : "bg-slate-800 hover:bg-sky-500/70"
+            onMouseDownCapture={() => setFocusedPane("editor")}
+            className={`relative flex min-h-0 min-w-0 flex-col overflow-hidden ${
+              focusedPane === "editor" ? "wb-pane-focused" : ""
             }`}
-          />
+          >
+            {focusedPane === "editor" && (
+              <div
+                aria-hidden="true"
+                className="wb-pane-focused pointer-events-none absolute inset-0 z-20"
+              />
+            )}
+            <CodeViewer />
+          </div>
 
-          <CodeViewer />
+          {!triageCollapsed && (
+            <>
+              <div
+                role="separator"
+                aria-orientation="vertical"
+                aria-label="Resize Triage Inspector pane"
+                title="Drag to resize · Double-click to reset pane widths"
+                onPointerDown={startPaneResize("right")}
+                onPointerMove={handlePanePointerMove}
+                onPointerUp={finishPaneResize}
+                onPointerCancel={finishPaneResize}
+                onDoubleClick={resetPaneWidths}
+                className={`cursor-col-resize transition-colors ${
+                  activeResizeSide === "right"
+                    ? "bg-wb-accent"
+                    : "bg-wb-border hover:bg-wb-accent/70"
+                }`}
+              />
 
-          <div
-            role="separator"
-            aria-orientation="vertical"
-            aria-label="Resize Triage Inspector pane"
-            title="Drag to resize · Double-click to reset pane widths"
-            onPointerDown={startPaneResize("right")}
-            onPointerMove={handlePanePointerMove}
-            onPointerUp={finishPaneResize}
-            onPointerCancel={finishPaneResize}
-            onDoubleClick={resetPaneWidths}
-            className={`cursor-col-resize transition-colors ${
-              activeResizeSide === "right"
-                ? "bg-sky-500"
-                : "bg-slate-800 hover:bg-sky-500/70"
-            }`}
-          />
-
-          <TriagePanel />
+              <div
+                onMouseDownCapture={() => setFocusedPane("triage")}
+                className={`relative flex min-h-0 min-w-0 flex-col overflow-hidden ${
+                  focusedPane === "triage" ? "wb-pane-focused" : ""
+                }`}
+              >
+                {focusedPane === "triage" && (
+                  <div
+                    aria-hidden="true"
+                    className="wb-pane-focused pointer-events-none absolute inset-0 z-20"
+                  />
+                )}
+                <TriagePanel />
+              </div>
+            </>
+          )}
         </main>
       )}
+
+      <StatusBar />
+      <ShortcutsModal />
     </div>
   );
 }
